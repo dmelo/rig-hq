@@ -438,7 +438,7 @@ function drawRig(r, now, here) {
   const working = r.rig.seats.filter((s) => s.state === "running").length;
   const unverified = r.rig.seats.filter((s) => s.unverified).length;
   drawRoomShell(r, `hsl(${h} 16% 42%)`, `hsl(${h} 16% 38%)`, `hsl(${h} 18% 74%)`, r.rig.name,
-    `${working}/${r.rig.seats.length} working${unverified ? ` · ${unverified} unverified` : ""}`);
+    `${working}/${r.rig.seats.length} working${unverified ? ` · ${unverified} unverified` : ""}${r.rig.staleSince ? ` · as of ${new Date(r.rig.staleSince).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}`);
   plant(r.x + r.w - 8, r.iy + 12);
   r.rig.seats.forEach((s, i) => {
     const c = chars.get(s.session); if (!c) return;
@@ -540,8 +540,9 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 function renderPanel() {
   const status = document.getElementById("status");
   const seats = world.rigs.reduce((n, r) => n + r.seats.length, 0);
-  status.textContent = world.daemonOk ? `${world.demo ? "demo · " : ""}${world.rigs.length} rigs · ${seats} seats · updated ${world.updatedAt ? new Date(world.updatedAt).toLocaleTimeString() : "—"}` : "daemon unreachable";
-  banner.hidden = world.daemonOk && !world.error?.startsWith("event");
+  const stale = world.rigs.filter((r) => r.staleSince).map((r) => r.name);
+  status.textContent = world.daemonOk ? `${world.demo ? "demo · " : ""}${world.rigs.length} rigs · ${seats} seats · updated ${world.updatedAt ? new Date(world.updatedAt).toLocaleTimeString() : "—"}${stale.length ? ` · daemon slow, ${stale.join(", ")} not refreshed` : ""}` : "daemon unreachable";
+  banner.hidden = !world.error || (world.daemonOk && !world.error.startsWith("event"));
   banner.textContent = world.error ? `OpenRig: ${world.error}` : "";
 
   const q = queueOrder();

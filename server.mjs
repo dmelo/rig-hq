@@ -37,7 +37,7 @@ const REPLAY = 200; // events replayed on the first connect to the daemon's stre
 const HISTORY = 60; // conversations kept for pages that open later
 const HISTORY_WINDOW_MS = 6 * 3600 * 1000; // replayed conversations younger than this are kept
 
-const state = { rigs: [], updatedAt: null, daemonOk: false, error: null, boss: BOSS, demo: DEMO, screens: SCREENS && !DEMO, input: INPUT && SCREENS && !DEMO };
+const state = { rigs: [], updatedAt: null, daemonOk: false, error: null, slow: null, boss: BOSS, demo: DEMO, screens: SCREENS && !DEMO, input: INPUT && SCREENS && !DEMO };
 const history = []; // recent conversation events, oldest first
 const seenOutbox = new Set(); // outboxIds already turned into conversations
 let lastEventId = null; // last SSE id from the daemon, sent back as Last-Event-ID on reconnect
@@ -45,8 +45,12 @@ const clients = new Set();
 
 // ---------------------------------------------------------------- daemon poll
 
+// The daemon is shared with the rigs and can take tens of seconds to answer
+// when the host is busy; a slow answer is still better than none.
+const READ_TIMEOUT_MS = 30000;
+const isTimeout = (e) => e?.name === "TimeoutError" || e?.name === "AbortError";
 async function getJson(path) {
-  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(8000) });
+  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
   return res.json();
 }
@@ -162,22 +166,44 @@ async function seatsOf(nodes) {
     .sort((a, b) => a.logicalId.localeCompare(b.logicalId));
 }
 
+// A read that fails keeps what was last shown. A rig whose seats couldn't be
+// read keeps its previous seats and is marked staleSince; the daemon is only
+// "unreachable" when it refuses the connection or there is nothing to show yet.
+// A timeout is "slow", not an error.
+function readFailedWith(e) {
+  const slow = isTimeout(e);
+  const nothing = state.rigs.length === 0;
+  Object.assign(state, {
+    daemonOk: slow && !nothing,
+    error: slow ? (nothing ? "the daemon is slow to answer; still trying" : null) : String(e.message ?? e),
+    slow: slow ? new Date().toISOString() : state.slow,
+  });
+  readFailed();
+}
+
 async function readAll() {
   fullDue = false;
   lastFull = Date.now();
   try {
     const ps = await getJson("/api/ps");
     const rigs = [];
+    let failed = null;
     for (const r of ps.filter((r) => !r.isArchived)) {
       lastRigRead.set(r.rigId, Date.now());
       dirty.delete(r.rigId);
-      rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: await seatsOf(await getJson(`/api/rigs/${r.rigId}/nodes`)) });
+      const prev = state.rigs.find((x) => x.id === r.rigId);
+      try {
+        rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: await seatsOf(await getJson(`/api/rigs/${r.rigId}/nodes`)), staleSince: null });
+      } catch (e) {
+        failed = e;
+        dirty.add(r.rigId); // read it again after the backoff gap
+        rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: prev?.seats ?? [], staleSince: prev?.staleSince ?? new Date().toISOString() });
+      }
     }
-    Object.assign(state, { rigs, updatedAt: new Date().toISOString(), daemonOk: true, error: null });
-    readOk();
+    Object.assign(state, { rigs, updatedAt: new Date().toISOString(), daemonOk: true, error: null, slow: failed ? new Date().toISOString() : null });
+    if (failed) readFailedWith(failed); else readOk();
   } catch (e) {
-    Object.assign(state, { daemonOk: false, error: String(e.message ?? e) });
-    readFailed();
+    readFailedWith(e);
     fullDue = true; // try again after the backoff gap
   }
   markReady();
@@ -186,15 +212,16 @@ async function readAll() {
 
 async function readRig(id) {
   lastRigRead.set(id, Date.now());
+  const rig = state.rigs.find((r) => r.id === id);
   try {
     const seats = await seatsOf(await getJson(`/api/rigs/${id}/nodes`));
-    const rig = state.rigs.find((r) => r.id === id);
-    if (rig) rig.seats = seats;
-    Object.assign(state, { updatedAt: new Date().toISOString(), daemonOk: true, error: null });
+    if (rig) Object.assign(rig, { seats, staleSince: null });
+    Object.assign(state, { updatedAt: new Date().toISOString(), daemonOk: true, error: null,
+      slow: state.rigs.some((r) => r.staleSince) ? state.slow : null });
     readOk();
   } catch (e) {
-    Object.assign(state, { daemonOk: false, error: String(e.message ?? e) });
-    readFailed();
+    if (rig && !rig.staleSince) rig.staleSince = new Date().toISOString();
+    readFailedWith(e);
     dirty.add(id); // read it again after the backoff gap
   }
 }
