@@ -336,6 +336,13 @@ function label(x, y, text, col, size = 3, align = "center") {
   ctx.fillText(text, Math.round(x), Math.round(y));
 }
 
+// An amber dot before a seat's name: the daemon flagged it (after a restart or
+// relaunch it couldn't prove the process), but the seat is alive.
+function flagDot(x, y, name) {
+  ctx.font = "3px ui-monospace, monospace";
+  R(Math.round(x - ctx.measureText(name).width / 2) - 3, y + 1, 2, 2, "#f2a93b");
+}
+
 function plant(x, y) { R(x - 2, y - 3, 5, 3, "#8a5a35"); R(x - 4, y - 9, 9, 6, "#2f7a45"); R(x - 2, y - 12, 5, 4, "#3d9a57"); }
 
 function drawRoomShell(r, floorA, floorB, wallFace, sign, sub) {
@@ -429,7 +436,9 @@ function drawCoffee(now, sitters) {
 function drawRig(r, now, here) {
   const h = hash(r.rig.name) % 360;
   const working = r.rig.seats.filter((s) => s.state === "running").length;
-  drawRoomShell(r, `hsl(${h} 16% 42%)`, `hsl(${h} 16% 38%)`, `hsl(${h} 18% 74%)`, r.rig.name, `${working}/${r.rig.seats.length} working`);
+  const unverified = r.rig.seats.filter((s) => s.unverified).length;
+  drawRoomShell(r, `hsl(${h} 16% 42%)`, `hsl(${h} 16% 38%)`, `hsl(${h} 18% 74%)`, r.rig.name,
+    `${working}/${r.rig.seats.length} working${unverified ? ` · ${unverified} unverified` : ""}`);
   plant(r.x + r.w - 8, r.iy + 12);
   r.rig.seats.forEach((s, i) => {
     const c = chars.get(s.session); if (!c) return;
@@ -442,6 +451,7 @@ function drawRig(r, now, here) {
       R(g.cx - 9, g.deskY - 3, 7, 4, "#30333b"); // monitor seen from behind
       if (s.state === "running") R(g.cx - 9, g.deskY - 4, 7, 1, "#5fd38d"); else if (s.state === "needs_input") R(g.cx - 9, g.deskY - 4, 7, 1, "#ff5c5c");
       label(g.cx, g.y - 21, s.seat, hl);
+      if (s.unverified) flagDot(g.cx, g.y - 21, s.seat);
       if (atDesk && s.state === "running") bubble(g.cx + 7, g.y - 15, ["·  ", "·· ", "···"][Math.floor(now / 350) % 3], "#e9f7ee");
     } else {
       R(g.cx - 12, g.deskY, 24, 7, "#9a6b43"); R(g.cx - 12, g.deskY + 5, 24, 2, "#7a5233");
@@ -449,6 +459,7 @@ function drawRig(r, now, here) {
       if (atDesk) drawPerson(g.x, g.y, "up", st);
       R(g.cx - 5, g.y - 3, 8, 3, "#30333b"); // chair seat
       label(g.cx, g.y + 1, s.seat, hl);
+      if (s.unverified) flagDot(g.cx, g.y + 1, s.seat);
       if (atDesk && s.state === "running") bubble(g.cx + 8, g.y - 15, ["·  ", "·· ", "···"][Math.floor(now / 350) % 3], "#e9f7ee");
     }
   });
@@ -585,7 +596,7 @@ canvas.addEventListener("mousemove", (e) => {
   canvas.style.cursor = hit ? "pointer" : "default";
   if (!hit) { tip.hidden = true; return; }
   const s = hit.seat;
-  tip.innerHTML = `<b>${esc(s.session)}</b>${esc(s.runtime)} · pod ${esc(s.pod)}<br><i>click to watch their screen</i><br>state: ${esc(s.state)}${s.reason ? ` (${esc(s.reason)})` : ""}<br>work: ${s.inProgress} in progress, ${s.pending} pending${s.lastActivityAt ? `<br>last event ${ago(Date.parse(s.lastActivityAt))} ago` : ""}${s.attach ? `<br><code>${esc(s.attach)}</code>` : ""}`;
+  tip.innerHTML = `<b>${esc(s.session)}</b>${esc(s.runtime)} · pod ${esc(s.pod)}<br><i>click to watch their screen</i><br>state: ${esc(s.state)}${s.reason ? ` (${esc(s.reason)})` : ""}${s.unverified ? `<br>daemon flag: ${esc(s.unverified)} (seat is alive; clear it with <code>rig seat clear-attention</code>)` : ""}<br>work: ${s.inProgress} in progress, ${s.pending} pending${s.lastActivityAt ? `<br>last event ${ago(Date.parse(s.lastActivityAt))} ago` : ""}${s.attach ? `<br><code>${esc(s.attach)}</code>` : ""}`;
   tip.hidden = false;
   const fr = canvas.parentElement.getBoundingClientRect();
   tip.style.left = `${Math.min(e.clientX - fr.left + canvas.parentElement.scrollLeft + 14, canvas.parentElement.scrollLeft + fr.width - 330)}px`;

@@ -4,6 +4,6 @@
   "type": "module",
   "description": "A pixel-art office for OpenRig agent teams: one room per rig, seats as people, your corner office and a coffee room",
   "license": "MIT",
-  "scripts": { "start": "node server.mjs" },
+  "scripts": { "start": "node server.mjs", "test": "node --test test/*.test.mjs" },
   "engines": { "node": ">=22" }
 }

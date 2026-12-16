@@ -22,6 +22,7 @@ import { hostname, networkInterfaces } from "node:os";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
+import { needsScreen, seatState } from "./seat-state.mjs";
 
 const PORT = Number(process.env.PORT ?? 7480);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -50,40 +51,25 @@ async function getJson(path) {
   return res.json();
 }
 
-// Working vs idle comes from the daemon's reconciled activity
-// (activityState.display), what `rig ps` and the TUI render.
-//
-// "Needs you" mirrors the daemon's own attention rule (seatNeedsAttention in
-// OpenRig 0.6.5's ps-projection), so the line at the boss's door matches
-// `rig ps`'s attention count:
-//   - a positive needsInput count from the reconciled state;
-//   - otherwise, the raw hook state (agentActivity), unless the seat's runtime
-//     has a trusted needs-input source that already says "no". Claude seats do
-//     (so an Esc-interrupted prompt doesn't stick); Codex seats don't yet (their
-//     hooks are on trial), and the daemon then counts a live PermissionRequest.
-//     The seat list doesn't expose that trust, so it's mirrored by runtime;
-//   - or the seat is held, errored, failed to start or flagged for attention.
-const DISPLAY = { working: "running", idle: "idle", "needs-input": "needs_input", unknown: "idle" };
-const TRUSTED_NEEDS_INPUT = new Set(["claude-code"]);
-function seatState(node) {
-  const as = node.activityState ?? {};
-  const raw = node.agentActivity ?? {};
-  let state = DISPLAY[as.display] ?? "idle";
-  let reason = as.needsInput?.reason ?? null;
-  const count = as.needsInput?.count ?? 0;
-  const rawNeeds = raw.state === "needs_input" && !raw.stale;
-  if (count > 0) state = "needs_input";
-  // With no reconciled state at all (a seat outside the daemon's tracking), the
-  // daemon has no trusted "no" either, and falls back to the raw hook for every runtime.
-  const trustedNo = node.activityState != null && TRUSTED_NEEDS_INPUT.has(node.runtime);
-  if (count === 0 && rawNeeds && !trustedNo) { state = "needs_input"; reason = raw.reason ?? "prompt"; }
-  const flag = node.lifecycleState === "attention_required" || node.startupStatus === "attention_required" ? "attention required"
-    : node.startupStatus === "failed" ? "startup failed"
-    : node.heldReason ? `held: ${node.heldReason}`
-    : node.latestError ? `error: ${String(node.latestError).slice(0, 80)}`
-    : null;
-  if (flag) { state = "needs_input"; reason = reason ?? flag; }
-  return { state, reason };
+// Working, idle or "needs you": see seat-state.mjs. A flagged seat whose
+// hooks don't vouch for it is judged from its screen, read here (plain text,
+// no colours) at most once per SCREEN_CHECK_MS per seat.
+const SCREEN_CHECK_MS = 20000;
+const screenCache = new Map(); // session -> { at, screen }
+async function screenOf(session) {
+  const hit = screenCache.get(session);
+  if (hit && Date.now() - hit.at < SCREEN_CHECK_MS) return hit.screen;
+  let screen = null;
+  try {
+    const target = `=${session}:`;
+    const [command, text] = await Promise.all([
+      tmux(["display-message", "-p", "-t", target, "#{pane_current_command}"]),
+      tmux(["capture-pane", "-p", "-t", target, "-S", "-40"]),
+    ]);
+    screen = { command: command.trim(), text };
+  } catch { /* no pane: the seat stays "needs you" */ }
+  screenCache.set(session, { at: Date.now(), screen });
+  return screen;
 }
 
 let markReady;
@@ -156,17 +142,18 @@ async function pump() {
   }
 }
 
-function seatsOf(nodes) {
-  return nodes
-    .filter((n) => n.nodeKind === "agent")
-    .map((n) => ({
+async function seatsOf(nodes) {
+  const agents = nodes.filter((n) => n.nodeKind === "agent");
+  const screens = await Promise.all(agents.map((n) => (needsScreen(n) ? screenOf(n.canonicalSessionName) : null)));
+  return agents
+    .map((n, i) => ({
       session: n.canonicalSessionName,
       seat: n.canonicalSessionName.split("@")[0],
       logicalId: n.logicalId,
       pod: n.podNamespace,
       runtime: n.runtime,
       lifecycle: n.lifecycleState,
-      ...seatState(n),
+      ...seatState(n, screens[i]),
       pending: n.pendingWorkCount ?? 0,
       inProgress: n.inProgressWorkCount ?? 0,
       lastActivityAt: n.lastActivityAt ?? null,
@@ -184,7 +171,7 @@ async function readAll() {
     for (const r of ps.filter((r) => !r.isArchived)) {
       lastRigRead.set(r.rigId, Date.now());
       dirty.delete(r.rigId);
-      rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: seatsOf(await getJson(`/api/rigs/${r.rigId}/nodes`)) });
+      rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: await seatsOf(await getJson(`/api/rigs/${r.rigId}/nodes`)) });
     }
     Object.assign(state, { rigs, updatedAt: new Date().toISOString(), daemonOk: true, error: null });
     readOk();
@@ -200,7 +187,7 @@ async function readAll() {
 async function readRig(id) {
   lastRigRead.set(id, Date.now());
   try {
-    const seats = seatsOf(await getJson(`/api/rigs/${id}/nodes`));
+    const seats = await seatsOf(await getJson(`/api/rigs/${id}/nodes`));
     const rig = state.rigs.find((r) => r.id === id);
     if (rig) rig.seats = seats;
     Object.assign(state, { updatedAt: new Date().toISOString(), daemonOk: true, error: null });
