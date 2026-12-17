@@ -545,6 +545,11 @@ function renderPanel() {
   banner.hidden = !world.error || (world.daemonOk && !world.error.startsWith("event"));
   banner.textContent = world.error ? `OpenRig: ${world.error}` : "";
 
+  const asks = world.asks ?? [];
+  document.getElementById("ask-count").textContent = asks.length;
+  document.getElementById("asks").innerHTML = asks.map((a) =>
+    `<li data-id="${esc(a.id)}" data-s="${esc(a.from)}"${openAsks.has(a.id) ? ` class="open"` : ""}><span class="when">${a.since ? ago(Date.parse(a.since)) : ""}</span><span class="who">${esc(a.from ?? "?")}${a.intent === "decision" ? " · decision" : ""}${a.priority && a.priority !== "routine" ? ` · ${esc(a.priority)}` : ""}</span><span class="what">${esc(a.summary)}</span><div class="body">${esc(a.body)}<code>${esc(a.id)} · to ${esc(a.to)} · answer in the TUI's Steering</code></div></li>`).join("");
+
   const q = queueOrder();
   document.getElementById("need-count").textContent = q.length;
   document.getElementById("needs").innerHTML = q.map((c) =>
@@ -552,6 +557,17 @@ function renderPanel() {
   document.getElementById("log").innerHTML = [...history].reverse().map((t, i) =>
     `<li data-i="${history.length - 1 - i}"><span class="when">${ago(t.at)}</span><span class="who">${esc(t.from?.split("@")[0])} ${esc(t.verb)} ${esc(t.to?.split("@")[0])}</span><span class="what">${esc(t.from?.split("@")[1] ?? "")} · ${esc(t.summary)}</span></li>`).join("");
 }
+
+// An ask opens in place to show its whole text; it stays open across redraws.
+const openAsks = new Set();
+document.getElementById("asks").addEventListener("click", (e) => {
+  const li = e.target.closest("li"); if (!li) return;
+  if (e.target.closest(".body")) return; // let text in the body be selected
+  const id = li.dataset.id;
+  if (openAsks.has(id)) openAsks.delete(id); else openAsks.add(id);
+  li.classList.toggle("open", openAsks.has(id));
+  if (li.dataset.s && chars.has(li.dataset.s)) highlight([li.dataset.s]);
+});
 
 document.getElementById("needs").addEventListener("click", (e) => {
   const li = e.target.closest("li"); if (!li) return;

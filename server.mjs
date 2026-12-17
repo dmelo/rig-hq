@@ -23,6 +23,7 @@ import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { needsScreen, seatState } from "./seat-state.mjs";
+import { asksFrom } from "./asks.mjs";
 
 const PORT = Number(process.env.PORT ?? 7480);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -37,7 +38,7 @@ const REPLAY = 200; // events replayed on the first connect to the daemon's stre
 const HISTORY = 60; // conversations kept for pages that open later
 const HISTORY_WINDOW_MS = 6 * 3600 * 1000; // replayed conversations younger than this are kept
 
-const state = { rigs: [], updatedAt: null, daemonOk: false, error: null, slow: null, boss: BOSS, demo: DEMO, screens: SCREENS && !DEMO, input: INPUT && SCREENS && !DEMO };
+const state = { rigs: [], asks: [], updatedAt: null, daemonOk: false, error: null, slow: null, boss: BOSS, demo: DEMO, screens: SCREENS && !DEMO, input: INPUT && SCREENS && !DEMO };
 const history = []; // recent conversation events, oldest first
 const seenOutbox = new Set(); // outboxIds already turned into conversations
 let lastEventId = null; // last SSE id from the daemon, sent back as Last-Event-ID on reconnect
@@ -224,6 +225,25 @@ async function readRig(id) {
     readFailedWith(e);
     dirty.add(id); // read it again after the backoff gap
   }
+}
+
+// ---------------------------------------------------------------------- asks
+
+// Questions seats filed for a person (asks.mjs), read every ASKS_MS while a
+// page is open. A failed read keeps the last list: the seats' own reads
+// already report a slow or missing daemon.
+const ASKS_MS = 15000;
+let asksBusy = false;
+async function readAsks() {
+  if (asksBusy) return;
+  asksBusy = true;
+  try {
+    const asks = asksFrom(await getJson("/api/queue/list?attention=1"));
+    if (JSON.stringify(asks) !== JSON.stringify(state.asks)) {
+      state.asks = asks;
+      broadcast({ kind: "state", state });
+    }
+  } catch { /* keep the last list */ } finally { asksBusy = false; }
 }
 
 // ----------------------------------------------------------------- rig send
@@ -584,8 +604,9 @@ if (DEMO) {
   markReady();
 } else {
   // One read at start, watched or not, so seat screens and input know the seats.
-  pump().then(() => pollOutboxes({ all: true }));
+  pump().then(() => pollOutboxes({ all: true })).then(readAsks);
   setInterval(() => { if (watching()) markFull(); }, FULL_MS);
+  setInterval(() => { if (watching()) readAsks(); }, ASKS_MS);
   setInterval(() => { if (watching()) pollOutboxes(); }, OUTBOX_MS);
   follow();
 }

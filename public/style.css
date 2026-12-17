@@ -39,6 +39,11 @@ li .who { font-weight: 600; }
 li .when { color: var(--muted); font-size: 11px; float: right; }
 li .what { color: var(--muted); display: block; margin-top: 2px; overflow-wrap: anywhere; }
 #needs li .who { color: var(--need); }
+#asks li .who { color: var(--accent); }
+#asks li .body { display: none; margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; }
+#asks li.open .body { display: block; }
+#asks li .body code { display: block; margin-top: 6px; color: var(--muted); font-size: 11px; }
+#asks:empty::after { content: "No open questions."; color: var(--muted); }
 #needs:empty::after { content: "Nobody. Enjoy the quiet."; color: var(--muted); }
 #log:empty::after { content: "No queue traffic in the last few hours."; color: var(--muted); }
 #tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line); padding: 8px 10px; max-width: 320px; font-size: 12px; box-shadow: 0 4px 16px #0006; z-index: 2; }
