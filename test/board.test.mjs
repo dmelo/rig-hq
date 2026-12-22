@@ -438,10 +438,10 @@ test("an issue taken up again after its merge is being built", () => {
 });
 
 test("a caveat in brackets, a question or a request isn't a READY", () => {
-  for (const s of ["AB-1 READY: web#7 at abc1234 (do not merge: loses data)", "AB-1 READY: web#7 at abc1234 (not ready until QA passes)", "AB-1: web 7 READY @abc1234 (after api 3 merges)",
+  for (const s of ["AB-1 READY: web#7 at abc1234 (do not merge: loses data)", "AB-1 READY: web#7 at abc1234 (not ready until QA passes)", "AB-1: web 7 READY @abc1234 (after api 3 merges)", "AB-1: web 7 READY @abc1234 (merge after 5, then retarget to main)",
     "AB-1: is web#7 READY at abc1234?", "AB-1: confirm web#7 READY at abc1234", "AB-1: rejected web#7 READY at abc1234", "AB-1: web 7 READY @abc1234 after the migration lands", "AB-1: web 7 READY @abc1234 assuming QA passes", "AB-1 READY? web#7 at abc1234"])
     assert.equal(says(s), null, s);
-  for (const s of ["AB-1 READY: web#7 at abc1234, withdrawal limits enforced", "AB-1 READY: web#7 at abc1234, revoked tokens return 401", "AB-1: web 7 READY @abc1234 (merge after 5, never signs anyone out)"])
+  for (const s of ["AB-1 READY: web#7 at abc1234, withdrawal limits enforced", "AB-1 READY: web#7 at abc1234, revoked tokens return 401", "AB-1: web 7 READY @abc1234 (never signs anyone out)"])
     assert.equal(says(s), "ready", s);
   assert.equal(says("AB-1: withdrawal limits QA passed", "", pr(), [before]), "ready");
 });
@@ -657,4 +657,39 @@ test("every open PR of a seat's branch is a card, and another team's aren't 'not
   assert.deepEqual(Object.keys(stages({ branches: { red: [seat] }, prs: [webPr(), webPr({ number: 8, url: "w8", base: "v1" })] })).sort(), ["my-web#7", "my-web#8"]);
   const out = board({ teams: [prTeam, { ...team("green"), repos: ["acme/my-web"] }], queue: { green: [item("AB-1: go")] }, prs: [webPr({ title: "AB-1: x" })] });
   assert.equal(out[0].notShown, 0);
+});
+
+test("the lead's word on a PR counts wherever the summary names it", () => {
+  const prs = [webPr(), webPr({ number: 8, url: "w8", branch: "b8", head: "eee0001" + "0".repeat(33) }), apiPr()];
+  const eight = (later, body) => after("web#8 BOTH READY (eee0001)", later, { prs, body, key: "my-web#8" });
+  for (const s of ["web#7 BOTH READY (abc1234); #8 has a codex Fix first", "web#7 both READY; web#8 is also Fix first (hold it)", "web#7 BOTH READY (abc1234); web#8 not READY, it loses data"]) assert.equal(eight(s), "review", s);
+  for (const s of ["web#7 BOTH READY (abc1234); merge before #8", "web#7 not READY until #8 lands", "web#7: Fix first; nothing on #8"]) assert.equal(eight(s), "ready", s);
+  // It is still only filed under the PR it starts with.
+  assert.equal(prBoard({ queue: { red: [item("web#8: go"), item("web#7: wait; #8 is fine", { state: "blocked", blockedOn: "the token" })] }, prs }).issues.find((c) => c.key === "my-web#8").blockers.length, 0);
+});
+
+test("a list may give each PR's commit bare, or a remark in brackets", () => {
+  const prs = [webPr(), webPr({ number: 8, url: "w8", branch: "b8", head: "eee0001" + "0".repeat(33) }), apiPr()];
+  assert.equal(after("api#3 READY at fff0001", "web#7 abc1234 + api#3 fff0001 not READY", { prs, key: "my-api#3" }), "review");
+  assert.deepEqual(stages({ queue: { red: [item("web#7 abc1234 and #8 eee0001 BOTH READY")] }, prs: prs.slice(0, 2) }), { "my-web#7": "ready", "my-web#8": "ready" });
+  assert.deepEqual(Object.keys(stages({ queue: { red: [item("Queue: web 7 + api 3 (landing page), then web 8")] }, prs })).length, 3);
+});
+
+test("'Fix first' is over only when the finding itself is", () => {
+  const then = (later, body) => after("web#7 BOTH READY (abc1234)", later, { prs: [webPr()], body });
+  for (const s of ["a closed account still signs in", "on the closed-account path", "2 of 3 fixed", "double tap is not answered"]) assert.equal(then(`web#7: codex Fix first, ${s}`), "review", s);
+  assert.equal(then("web#7: codex's Fix first is being fixed"), "review");
+  for (const s of ["Fix-first from codex", "needs changes, loses data", "codex requests changes", "on hold", "hold the merge"]) assert.equal(then(`web#7: ${s}`), "review", s);
+  for (const s of ["both Fix first points closed", "codex's Fix first is fixed", "closed the Fix first"]) assert.equal(then(`web#7 BOTH READY (abc1234); ${s}`), "ready", s);
+  for (const b of ["my-web PR 7 is not READY, loses data", "PR 7: Fix first", "https://github.com/acme/my-web/pull/7: Fix first", "Fix first.\n1. loses data", "# Verdict: Fix first"]) assert.equal(then("web#7: codex verdict", b), "review", b);
+});
+
+test("a condition anywhere in a report's brackets holds it", () => {
+  const stage = (s) => stages({ queue: { red: [item(s)] }, prs: [webPr()] })["my-web#7"];
+  for (const s of ["web#7 BOTH READY (abc1234, after api#3)", "web#7 BOTH READY (abc1234; merge after api#3)", "web#7 READY at abc1234 (merge after api#3)"]) assert.equal(stage(s), "review", s);
+  for (const s of ["web#7 BOTH READY (abc1234, CI green)", "web#7 READY at abc1234 (merge before #8)"]) assert.equal(stage(s), "ready", s);
+});
+
+test("a PR into a shared branch isn't held by that branch's old release PR", () => {
+  for (const base of ["qa", "stage", "release-2.0"]) assert.equal(only({ queue: { red: [item("AB-1 READY: web 7 at abc1234")] }, prs: [pr({ base }), pr({ number: 5, url: "w5", title: "Promote", branch: base, base: "main", state: "merged", mergedAt: hoursAgo(50) })] }).stage, "ready", base);
 });

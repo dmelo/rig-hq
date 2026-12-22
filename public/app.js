@@ -655,14 +655,14 @@ function cardHtml(c) {
     : c.ready.of > 1 ? `${c.ready.count} of ${c.ready.of} PRs ready` : "") : "";
   // Only worth a line when Jira and GitHub disagree; the open card always has it.
   const clash = !c.jira ? "" : c.stage === "done" ? (c.jira.done ? "" : `Merged, but Jira says ${c.jira.status}`) : c.jira.done ? `Jira says ${c.jira.status}, but a PR is open` : "";
-  const open = openCards.has(c.key);
+  const open = openCards.has(c.id ?? c.key);
   const more = !open ? "" : `<div class="more">
     ${c.prs.length ? `<ul>${c.prs.map(prLine).join("")}</ul>` : "<p>No pull request found.</p>"}
     ${c.jira ? `<p><b>Jira:</b> ${esc(c.jira.status)}</p>` : ""}
     ${c.branches.length ? `<p>${c.branches.map((b) => `${esc(b.seat)} has ${esc(b.branch)} checked out in ${esc(b.repo)}`).join("<br>")}</p>` : ""}
     ${[...c.blockers.map((b) => ["Blocked", b]), ...c.waits.map((b) => ["You", b])].map(([k, b]) => `<p><b>${k}:</b> ${esc(b.text)}${b.since ? ` <i>(${esc(b.from)}, ${ago(Date.parse(b.since))} ago)</i>` : ""}</p>`).join("")}
     ${c.latest ? `<p><b>Latest:</b> ${esc(c.latest.from)} → ${esc(c.latest.to)}, ${ago(Date.parse(c.latest.at))} ago: ${esc(c.latest.summary)}</p>` : ""}</div>`;
-  return `<article class="${pinOf(c)}${open ? " open" : ""}" data-key="${esc(c.key)}" tabindex="0" aria-expanded="${open}">
+  return `<article class="${pinOf(c)}${open ? " open" : ""}" data-key="${esc(c.id ?? c.key)}" tabindex="0" aria-expanded="${open}">
     <div class="top"><b>${link(c.url, [c.key, ...c.also].join(", "))}</b><span>${c.quiet ? "quiet · " : ""}${c.stage === "done" ? `merged ${ago(mergedAt(c))} ago` : c.lastAt ? ago(Date.parse(c.lastAt)) : ""}</span></div>
     <div class="title">${esc(c.title ?? "")}</div>
     ${note ? `<div class="note">${esc(note)}</div>` : ""}${clash ? `<div class="note">${esc(clash)}</div>` : ""}${why ? `<div class="why ${why[0]}">${esc(why[1])}</div>` : ""}${more}</article>`;
