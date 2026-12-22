@@ -1,0 +1,504 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { checksOf, declared, deriveBoard, missingItems, leadingKeys } from "../board.mjs";
+import { parseConfig } from "../board-source.mjs";
+
+// Shaped like OpenRig 0.7.32 queue items and `gh pr list`; all text made up.
+const NOW = Date.parse("2026-01-10T12:00:00Z");
+const hoursAgo = (h) => new Date(NOW - h * 3600e3).toISOString();
+const HEAD = "abc1234def5678900000000000000000000000aa";
+const team = (rig = "red") => ({ rig, issues: "AB-\\d+", url: "https://issues.example/{key}", lead: "pm-lead", repos: ["acme/web", "acme/api"] });
+let n = 0;
+const item = (summary, o = {}) => ({ qitemId: `qitem-${++n}`, summary, body: "", state: "done", sourceSession: "orch-lead@red", destinationSession: "pm-lead@red", blockedOn: null, tsCreated: hoursAgo(1), tsUpdated: hoursAgo(1), ...o });
+const pr = (o = {}) => ({ repo: "acme/web", number: 7, url: "https://github.com/acme/web/pull/7", title: "AB-1: Add export", branch: "AB-1", head: HEAD, state: "open", draft: false, checks: "passing", conflict: false, updatedAt: hoursAgo(1), mergedAt: null, ...o });
+const board = (o) => deriveBoard({ teams: [team()], queue: {}, branches: {}, prs: [], boss: "Sam", now: NOW, ...o });
+const only = (o) => { const [t] = board(o); assert.equal(t.issues.length, 1); return t.issues[0]; };
+
+test("a summary is about its first key and those chained to it, not later mentions", () => {
+  assert.deepEqual(leadingKeys("AB-1: fix it; AB-2 merged", "AB-\\d+"), ["AB-1"]);
+  assert.deepEqual(leadingKeys("AB-1 + AB-2: both", "AB-\\d+"), ["AB-1", "AB-2"]);
+  assert.deepEqual(leadingKeys("AB-1/2/3: three", "AB-\\d+"), ["AB-1", "AB-2", "AB-3"]);
+  assert.deepEqual(leadingKeys("READY, due today: AB-9 web 7", "AB-\\d+"), ["AB-9"]);
+  assert.deepEqual(leadingKeys("nothing here", "AB-\\d+"), []);
+  assert.deepEqual(leadingKeys("Sweep AB-1..9: nine PRs", "AB-\\d+"), []);
+  assert.deepEqual(leadingKeys("Follow-ups closed on my side; three are left over (AB-8 check)", "AB-\\d+"), []);
+});
+
+test("READY counts only at the commit GitHub has now", () => {
+  assert.equal(declared(pr(), [item("AB-1 READY: web#7 at abc1234")], "pm-lead"), "ready");
+  assert.equal(declared(pr(), [item("AB-1: web 7 READY @abc1234def")], "pm-lead"), "ready");
+  assert.equal(declared(pr(), [item("AB-1 READY: web#7 at 9999aaa")], "pm-lead"), "changed");
+  assert.equal(declared(pr(), [item("AB-1 READY: web#70 at 9999aaa")], "pm-lead"), null);
+  assert.equal(declared(pr(), [item("AB-1 READY: web#7")], "pm-lead"), null);
+});
+
+test("READY needs the lead, and 'not READY' isn't READY", () => {
+  assert.equal(declared(pr(), [item("AB-1 READY: web#7 at abc1234", { sourceSession: "dev-web@red", destinationSession: "orch-lead@red" })], "pm-lead"), null);
+  assert.equal(declared(pr(), [item("AB-1 not READY: web#7 at abc1234")], "pm-lead"), null);
+});
+
+test("a branch with no PR is being built", () => {
+  const c = only({ branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1" }] }, queue: { red: [item("AB-1: add export")] } });
+  assert.equal(c.stage, "building");
+  assert.deepEqual(c.seats, ["dev-web"]);
+  assert.equal(c.title, "add export");
+  assert.equal(c.url, "https://issues.example/AB-1");
+});
+
+test("an open PR is in review until the lead reports it READY", () => {
+  assert.equal(only({ queue: { red: [item("AB-1: go")] }, prs: [pr()] }).stage, "review");
+  assert.equal(only({ queue: { red: [item("AB-1 READY: web#7 at abc1234")] }, prs: [pr()] }).stage, "ready");
+});
+
+test("ready needs every open PR of the issue", () => {
+  const api = pr({ repo: "acme/api", number: 3, head: "fff0001" + "0".repeat(33) });
+  const c = only({ queue: { red: [item("AB-1 READY: web#7 at abc1234")] }, prs: [pr(), api] });
+  assert.equal(c.stage, "review");
+  assert.deepEqual(c.ready, { of: 2, count: 1 });
+});
+
+test("failing CI, a conflict or a draft keeps a reported PR out of ready", () => {
+  const queue = { red: [item("AB-1 READY: web#7 at abc1234")] };
+  const failing = only({ queue, prs: [pr({ checks: "failing" })] });
+  assert.equal(failing.stage, "review");
+  assert.equal(failing.blockers[0].text, "CI failing in web#7");
+  assert.equal(only({ queue, prs: [pr({ conflict: true })] }).blockers[0].text, "merge conflict in web#7");
+  assert.equal(only({ queue, prs: [pr({ draft: true })] }).stage, "review");
+  assert.equal(only({ queue, prs: [pr({ checks: "pending" })] }).stage, "review");
+  assert.equal(only({ queue, prs: [pr({ conflict: null })] }).stage, "review"); // GitHub doesn't know yet
+});
+
+test("merged issues stay for a week, whatever branch was left behind", () => {
+  const branches = { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1" }] };
+  const merged = (h) => [pr({ state: "merged", mergedAt: hoursAgo(h) })];
+  assert.equal(only({ branches, prs: merged(24) }).stage, "done");
+  assert.equal(board({ branches, prs: merged(24 * 8) })[0].issues.length, 0);
+});
+
+test("blockers say what they wait on, and closed ones drop off", () => {
+  const dep = item("AB-1: schema change", { state: "in-progress", destinationSession: "dev-api@red" });
+  const gone = item("AB-1: old step", { state: "done" });
+  const c = only({ prs: [pr()], queue: { red: [dep, gone,
+    item("AB-1: web part", { state: "blocked", blockedOn: dep.qitemId }),
+    item("AB-1: other part", { state: "blocked", blockedOn: gone.qitemId })] } });
+  assert.deepEqual(c.blockers.map((b) => b.text), ["waiting on dev-api: AB-1: schema change"]);
+  assert.deepEqual(c.waits, []);
+});
+
+test("what waits on the boss is kept apart, and outlives the merge", () => {
+  const queue = { red: [item("AB-1: web 7", { state: "blocked", blockedOn: "Sam: merged. Left: rotate the key" }),
+    item("AB-1: child", { state: "blocked", blockedOn: "external:ci-run-1", tsCreated: hoursAgo(9), tsUpdated: hoursAgo(9) })] };
+  const c = only({ queue, prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })] });
+  assert.equal(c.waits[0].text, "rotate the key");
+  assert.deepEqual(c.blockers, []);
+});
+
+test("a wait older than the merge was for the merge", () => {
+  const queue = { red: [item("AB-1: web 7", { state: "blocked", blockedOn: "Sam: merge web 7", tsUpdated: hoursAgo(9) })] };
+  assert.deepEqual(only({ queue, prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })] }).waits, []);
+});
+
+test("issues closed by the same PR share a card", () => {
+  const c = only({ queue: { red: [item("AB-1/2: both")] }, prs: [pr({ title: "AB-1, AB-2: Add export" })] });
+  assert.deepEqual([c.key, c.also, c.title], ["AB-1", ["AB-2"], "Add export"]);
+});
+
+test("done in Jira: off the board, unless a PR is still open or just merged", () => {
+  const queue = { red: [item("AB-1: note")] };
+  const tracker = { "AB-1": { status: "Closed", done: true, title: "Export orders" } };
+  assert.equal(only({ queue }).stage, "building");
+  assert.equal(board({ queue, tracker })[0].issues.length, 0);
+  const open = only({ queue, tracker, prs: [pr()] });
+  assert.deepEqual([open.stage, open.jira, open.title], ["review", { status: "Closed", done: true }, "Export orders"]);
+  assert.equal(only({ queue, tracker, prs: [pr({ state: "merged", mergedAt: hoursAgo(2) })] }).stage, "done");
+});
+
+test("an issue nobody touched for a day is quiet; a ready one isn't", () => {
+  const old = { tsCreated: hoursAgo(50), tsUpdated: hoursAgo(50) };
+  const stale = [pr({ updatedAt: hoursAgo(50) })];
+  assert.equal(only({ queue: { red: [item("AB-1: go", old)] }, prs: stale }).quiet, true);
+  assert.equal(only({ queue: { red: [item("AB-1 READY: web#7 at abc1234", old)] }, prs: stale }).quiet, false);
+  assert.equal(only({ queue: { red: [item("AB-1: go")] }, prs: stale }).quiet, false);
+});
+
+test("teams sharing repos: the one talking about the issue most has it", () => {
+  const [red, blue] = deriveBoard({ teams: [team("red"), team("blue")], boss: "Sam", now: NOW, prs: [pr()],
+    queue: { red: [item("AB-1: a"), item("AB-1: b")], blue: [item("AB-1: fyi")] }, branches: {} });
+  assert.equal(red.issues.length, 1);
+  assert.equal(blue.issues.length, 0);
+});
+
+test("an open PR no team mentions gets its own row", () => {
+  const b = board({ prs: [pr()] });
+  assert.equal(b[1].rig, null);
+  assert.equal(b[1].issues[0].key, "AB-1");
+});
+
+test("sums up checks", () => {
+  assert.equal(checksOf([]), null);
+  assert.equal(checksOf([{ conclusion: "SUCCESS" }, { conclusion: "SKIPPED" }]), "passing");
+  assert.equal(checksOf([{ conclusion: "SUCCESS" }, { conclusion: "", status: "IN_PROGRESS" }]), "pending");
+  assert.equal(checksOf([{ conclusion: "FAILURE" }, { status: "QUEUED" }]), "failing");
+});
+
+test("config: fills defaults and refuses what it can't use", () => {
+  assert.deepEqual(parseConfig({ teams: { red: { issues: "AB-\\d+", repos: ["acme/web"] } } }),
+    [{ rig: "red", issues: "AB-\\d+", url: null, lead: "pm-lead", repos: ["acme/web"], jira: false }]);
+  assert.throws(() => parseConfig({}), /no teams/);
+  assert.throws(() => parseConfig({ teams: { red: {} } }), /needs "issues"/);
+  assert.throws(() => parseConfig({ teams: { red: { issues: "A", repos: ["--web"] } } }), /owner\/name/);
+  assert.throws(() => parseConfig({ teams: { red: { issues: "A", url: "javascript:1" } } }), /http/);
+});
+
+// ---- cases found in review
+
+test("the lead's latest word on a PR wins", () => {
+  const ready = item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) });
+  const back = item("AB-1 not READY: found a bug in web#7", { tsCreated: hoursAgo(1) });
+  assert.equal(declared(pr(), [ready, back], "pm-lead"), null);
+  assert.equal(declared(pr(), [back, ready, item("AB-1 READY again: web#7 at abc1234", { tsCreated: hoursAgo(0.5) })], "pm-lead"), "ready");
+});
+
+test("a short commit of only digits still counts", () => {
+  assert.equal(declared(pr({ head: "1234567" + "a".repeat(33) }), [item("AB-1 READY: web#7 at 1234567")], "pm-lead"), "ready");
+});
+
+test("issues sharing a PR keep each other's blockers and READY reports", () => {
+  const prs = [pr({ title: "AB-1, AB-2: Add export" })];
+  const c = only({ prs, queue: { red: [item("AB-1: go"), item("AB-2: colour", { state: "blocked", blockedOn: "Sam: pick a colour", tsUpdated: hoursAgo(3) })] } });
+  assert.deepEqual([c.key, c.also, c.waits.map((w) => w.text)], ["AB-1", ["AB-2"], ["pick a colour"]]);
+  assert.equal(only({ prs, queue: { red: [item("AB-1: go"), item("AB-2 READY: web#7 at abc1234", { tsUpdated: hoursAgo(3) })] } }).stage, "ready");
+});
+
+test("a cancelled run that was replaced doesn't count", () => {
+  const run = (conclusion, startedAt, name = "ci") => ({ name, workflowName: "CI", conclusion, startedAt });
+  assert.equal(checksOf([run("CANCELLED", "2026-01-01T10:00:00Z"), run("SUCCESS", "2026-01-01T10:05:00Z")]), "passing");
+  assert.equal(checksOf([run("SUCCESS", "2026-01-01T10:00:00Z"), run("FAILURE", "2026-01-01T10:05:00Z")]), "failing");
+  assert.equal(checksOf([run("FAILURE", "2026-01-01T10:00:00Z"), run("SUCCESS", "2026-01-01T10:05:00Z", "lint")]), "failing");
+  assert.equal(checksOf([run("SUCCESS", "2026-01-01T10:00:00Z"), { name: "ci", workflowName: "CI", conclusion: "", status: "QUEUED", startedAt: "0001-01-01T00:00:00Z" }]), "pending");
+});
+
+test("work left in another branch keeps an issue building after one PR merges", () => {
+  const merged = (h) => [pr({ state: "merged", mergedAt: hoursAgo(h) })];
+  const branches = { red: [{ seat: "dev-api", repo: "acme/api", branch: "AB-1-part2" }] };
+  assert.equal(only({ branches, prs: merged(5) }).stage, "building");
+  assert.equal(only({ branches, prs: merged(24 * 8), queue: { red: [item("AB-1: part 2")] } }).stage, "building");
+});
+
+test("a blocker raised after the merge still shows", () => {
+  const queue = { red: [item("AB-1: release", { state: "blocked", blockedOn: "external:store-review", tsCreated: hoursAgo(2) }),
+    item("AB-1: old", { state: "blocked", blockedOn: "external:ci", tsCreated: hoursAgo(9), tsUpdated: hoursAgo(9) })] };
+  const c = only({ queue, prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })] });
+  assert.deepEqual([c.stage, c.blockers.map((b) => b.text)], ["done", ["store-review"]]);
+});
+
+test("what is left for the boss outlives the week, until Jira says done", () => {
+  const o = { queue: { red: [item("AB-1: web 7", { state: "blocked", blockedOn: "Sam: rotate the key" })] }, prs: [pr({ state: "merged", mergedAt: hoursAgo(24 * 8) })] };
+  assert.equal(only(o).waits[0].text, "rotate the key");
+  assert.equal(board({ ...o, tracker: { "AB-1": { status: "Done", done: true, title: "x" } } })[0].issues.length, 0);
+});
+
+test("a blocker follows its item when that is handed on", () => {
+  const a = item("AB-1: schema", { state: "handed-off", destinationSession: "dev-api@red" });
+  const b = (state) => item("AB-1: schema", { state, handedOffFrom: a.qitemId, destinationSession: "dev-db@red" });
+  const web = item("AB-1: web", { state: "blocked", blockedOn: a.qitemId });
+  assert.equal(only({ prs: [pr()], queue: { red: [web, a, b("in-progress")] } }).blockers[0]?.text, "waiting on dev-db: AB-1: schema");
+  assert.deepEqual(only({ prs: [pr()], queue: { red: [web, a, b("done")] } }).blockers, []);
+});
+
+test("only a wait addressed to the boss is the boss's", () => {
+  const waits = (blockedOn, boss) => only({ boss, prs: [pr()], queue: { red: [item("AB-1: web", { state: "blocked", blockedOn })] } }).waits.length;
+  assert.equal(waits("dev-ml: will ping you with the schema", "You"), 0);
+  assert.equal(waits("vendor reply; Sam already asked", "Sam"), 0);
+  assert.equal(waits("Samuel: schema", "Sam"), 0);
+  for (const on of ["Sam: pick", "Sam (AB-1): pick", "Sam to pick", "Sam's call", "external:sam-decision", "external:human", "reported; waiting on Sam: merge"]) assert.equal(waits(on, "Sam"), 1, on);
+  assert.equal(waits("José: pick", "José"), 1);
+});
+
+test("a pattern with groups works", () => {
+  assert.deepEqual(leadingKeys("AB-1/2: both", "(AB|CD)-\\d+"), ["AB-1", "AB-2"]);
+});
+
+test("a PR with no team links to the tracker its key belongs to", () => {
+  const blue = { ...team("blue"), issues: "CD-\\d+", url: "https://blue.example/{key}" };
+  const b = deriveBoard({ teams: [team(), blue], queue: {}, branches: {}, boss: "Sam", now: NOW, prs: [pr({ title: "CD-5: y", branch: "CD-5" })] });
+  assert.deepEqual([b.at(-1).issues[0].url, b.at(-1).issues[0].title], ["https://blue.example/CD-5", "y"]);
+});
+
+test("a PR closed without merging isn't work, unless the branch moved on", () => {
+  const prs = [pr({ state: "closed" })];
+  const on = (head) => ({ prs, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1", head }] } });
+  assert.equal(board(on(HEAD))[0].issues.length, 0);
+  assert.equal(only(on("9".repeat(40))).stage, "building");
+  assert.equal(board({ prs, queue: { red: [item("AB-1: dropped")] } })[0].issues.length, 0);
+  assert.equal(only({ prs, queue: { red: [item("AB-1: redo", { state: "in-progress" })] } }).stage, "building");
+});
+
+test("a boss's name can have a hyphen", () => {
+  assert.equal(only({ boss: "Jean-Luc", prs: [pr()], queue: { red: [item("AB-1: x", { state: "blocked", blockedOn: "Jean-Luc: pick" })] } }).waits[0].text, "pick");
+});
+
+test("an open item keeps its issue on the board, however old, PR closed or not", () => {
+  const old = item("AB-1: x", { state: "blocked", blockedOn: "Sam: pick", tsCreated: hoursAgo(99), tsUpdated: hoursAgo(99) });
+  assert.equal(only({ queue: { red: [old] } }).waits.length, 1);
+  assert.equal(only({ queue: { red: [old] }, prs: [pr({ state: "closed" })] }).waits.length, 1);
+});
+
+test("other ways to take a READY back", () => {
+  for (const s of ["no longer READY: web#7 at abc1234 loses data", "web#7 at abc1234 isn't READY yet", "READY WITHDRAWN on web 7 (two bugs)", "web#7 at abc1234 is not yet READY"])
+    assert.equal(declared(pr(), [item(`AB-1 ${s}`), item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) })], "pm-lead"), null, s);
+});
+
+test("a blocker raised after the READY report holds the card back", () => {
+  const ready = item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) });
+  const hold = (h) => item("AB-1: hold", { state: "blocked", blockedOn: "dev-api: fix the migration", tsCreated: hoursAgo(h), tsUpdated: hoursAgo(h), sourceSession: "dev-web@red", destinationSession: "dev-web@red" });
+  const late = only({ prs: [pr()], queue: { red: [ready, hold(1)] } });
+  assert.deepEqual([late.stage, late.blockers.length], ["review", 1]);
+  assert.equal(only({ prs: [pr()], queue: { red: [ready, hold(9)] } }).stage, "ready");
+});
+
+test("a pass doesn't hide a failure of the same name from another event", () => {
+  const run = (conclusion, startedAt) => ({ name: "test", workflowName: "CI", conclusion, startedAt });
+  assert.equal(checksOf([run("FAILURE", "2026-01-01T10:00:00Z"), run("SUCCESS", "2026-01-01T10:00:02Z")]), "failing");
+  assert.equal(checksOf([run("SUCCESS", "2026-01-01T10:00:00Z"), run("CANCELLED", "2026-01-01T10:00:02Z")]), "failing");
+});
+
+test("an issue that moved to another team goes with it, history included", () => {
+  const old = { tsCreated: hoursAgo(24 * 20), tsUpdated: hoursAgo(24 * 20) };
+  const blueItem = (s, o) => item(s, { sourceSession: "orch-lead@blue", destinationSession: "pm-lead@blue", ...o });
+  const queue = { red: [item("AB-1: a", old), item("AB-1: b", old), item("AB-1: c", old)],
+    blue: [blueItem("AB-1 READY: web#7 at abc1234"), blueItem("AB-1: q", { state: "blocked", blockedOn: "Sam: pick" })] };
+  const [red, blue] = deriveBoard({ teams: [team("red"), team("blue")], boss: "Sam", now: NOW, prs: [pr()], queue, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1" }] } });
+  assert.equal(red.issues.length, 0);
+  assert.deepEqual([blue.issues[0].stage, blue.issues[0].waits.length, blue.issues[0].seats], ["ready", 1, ["dev-web@red"]]);
+});
+
+test("new commits on a branch that already merged are work; an old checkout isn't", () => {
+  const prs = [pr({ state: "merged", mergedAt: hoursAgo(24 * 2) })];
+  const on = (o) => only({ prs, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1", head: "9".repeat(40), ...o }] } }).stage;
+  assert.equal(on({ unmerged: true, committedAt: hoursAgo(1) }), "building");
+  assert.equal(on({ unmerged: true, committedAt: hoursAgo(24 * 3) }), "done"); // left behind before the merge
+  assert.equal(on({ unmerged: false, committedAt: hoursAgo(1) }), "done"); // moved to main
+});
+
+test("a key only mentioned in a PR's title doesn't claim it", () => {
+  const b = board({ queue: { red: [item("AB-1: go"), item("AB-9: go")] }, prs: [pr({ state: "merged", mergedAt: hoursAgo(20) }), pr({ number: 8, url: "u8", title: "AB-9: follow-up to AB-1", branch: "AB-9" })] });
+  assert.deepEqual(b[0].issues.map((c) => [c.key, c.stage]).sort(), [["AB-1", "done"], ["AB-9", "review"]]);
+  assert.equal(only({ queue: { red: [item("AB-1: go")] }, prs: [pr({ title: "Export orders as CSV, with the header row translated [AB-1]", branch: "export" })] }).stage, "review");
+});
+
+test("a blocker follows an item closed as handed to another", () => {
+  const b = item("AB-1: schema", { state: "in-progress", destinationSession: "dev-db@red" });
+  const a = item("AB-1: schema", { state: "done", closureReason: "handed_off_to", closureTarget: b.qitemId });
+  assert.equal(only({ prs: [pr()], queue: { red: [a, b, item("AB-1: web", { state: "blocked", blockedOn: a.qitemId })] } }).blockers[0]?.text, "waiting on dev-db: AB-1: schema");
+});
+
+test("an unknown queue item is looked up, not shown as a raw id", () => {
+  const web = item("AB-1: web", { state: "blocked", blockedOn: "qitem-elsewhere-1" });
+  const c = (others) => only({ prs: [pr()], queue: { red: [web] }, others });
+  assert.equal(c([]).blockers[0].text, "waiting on another queue item");
+  assert.deepEqual(c([item("x", { qitemId: "qitem-elsewhere-1", state: "done" })]).blockers, []);
+});
+
+test("keys next to a symbol or an underscore are found", () => {
+  assert.deepEqual(leadingKeys("#12: fix", "#\\d+"), ["#12"]);
+  assert.deepEqual(leadingKeys("AB-12: fix", "AB-1"), []);
+  assert.deepEqual(only({ branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1_export" }] } }).seats, ["dev-web"]);
+});
+
+test("a PR on a team's card isn't also listed as having no team", () => {
+  const b = board({ queue: { red: [item("AB-1: go")] }, prs: [pr({ title: "AB-1, AB-2: Add export" })] });
+  assert.deepEqual([b.length, b[0].issues.map((c) => [c.key, c.also])], [1, [["AB-1", ["AB-2"]]]]);
+});
+
+// ---- READY is a report, not a word: where it stands and what it names
+
+const API = "fff0001" + "b".repeat(33);
+const api = pr({ repo: "acme/api", number: 3, url: "u3", branch: "AB-1", head: API });
+const says = (summary, body = "", p = pr(), older = []) => declared(p, [item(summary, { body }), ...older], "pm-lead", [pr(), api]);
+const before = item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(9) });
+
+test("the forms a READY report takes", () => {
+  for (const s of ["AB-1 READY: web 7 at abc1234, review-rev ready; one small decision", "AB-1: web 7 READY @abc1234 (Product JSON-LD). 3 checks answered",
+    "READY, URGENT, due today: AB-1 web 7 @abc1234, both reviewers", "READY: AB-1 (security) web 7 @abc1234, both reviewers", "AB-1 p1: web 7 READY to merge @abc1234",
+    "AB-1 READY again: web#7 at abc1234", "AB-1 READY at abc1234", "AB-1 no longer blocked, READY: web#7 at abc1234", "AB-1: web#7 doesn't conflict, READY at abc1234",
+    "AB-1: web#7 at abc1234 is READY", "AB-1 follow-up READY: web 7 @abc1234", "AB-1: web#5 and #7 READY @abc1234", "AB-1: web#7 and #5 READY @abc1234", "READY: AB-1 api 3 @fff0001 first, then web 7 @abc1234; stays off until the setting changes"])
+    assert.equal(says(s), "ready", s);
+  assert.equal(says("AB-1: api 3 + web 7 READY. Deploy api first", "web at abc1234, api at fff0001"), "ready");
+  assert.equal(says("AB-1 READY TO TEST: api 3 + web 5/7/9; merge order inside", "web#7 abc1234"), "ready");
+});
+
+test("READY in passing isn't a report", () => {
+  for (const s of ["AB-1: withdrawing READY for web#7 at abc1234, it loses data", "AB-1: web#7 at abc1234 is almost READY, one test missing", "AB-1 READY for review: web#7 at abc1234",
+    "AB-1: codex READY on web 7 @abc1234; rev still reviewing", "AB-1: retract READY, web#7 at abc1234", "AB-1: can be READY when web#7 at abc1234 passes"])
+    assert.equal(says(s), null, s);
+});
+
+test("READY covers the PRs it names, not every commit in the text", () => {
+  assert.equal(says("AB-1: api#3 READY at fff0001", "web#7 at abc1234 is not ready, tests are missing"), null);
+  assert.equal(says("AB-1: api#3 READY at fff0001, web#7 at abc1234 needs a second review"), null);
+  assert.equal(says("AB-1 READY: api#3 at fff0001; web#7 at abc1234 needs a second review"), null);
+  assert.equal(says("AB-1: web#7 READY at abc1234; api#3 not ready"), "ready");
+  assert.equal(says("AB-1: web#7 READY at abc1234; api#3 not ready", "", api, [item("AB-1 READY: api#3 at fff0001", { tsCreated: hoursAgo(9) })]), null);
+});
+
+test("taking a READY back", () => {
+  for (const [s, body] of [["AB-1 not READY: loses data", "Finding #1: the header row is dropped"], ["AB-1: withdrawing READY for web#7"], ["AB-1: READY withdrawn", "see api#3"], ["AB-1: web#7 is almost ready"], ["AB-1: api#3 at fff0001 READY", "web#7 is not ready"]])
+    assert.equal(says(s, body, pr(), [before]), null, s);
+  assert.equal(says("AB-1: api#3 not ready", "", pr(), [before]), "ready");
+  assert.equal(says("AB-1: merged the ready docs", "", pr(), [before]), "ready");
+});
+
+test("another team's setting doesn't make this team's seats leads", () => {
+  const queue = { red: [item("AB-1 READY: web#7 at abc1234", { sourceSession: "orch-lead@red", destinationSession: "review-rev@red" })] };
+  const b = deriveBoard({ teams: [team("red"), { ...team("blue"), lead: "orch-lead" }], boss: "Sam", now: NOW, prs: [pr()], branches: {}, queue });
+  assert.equal(b[0].issues[0].stage, "review");
+});
+
+test("what counts is when an item became blocked, not when it was made", () => {
+  const ready = item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) });
+  const late = (blockedOn) => only({ prs: [pr()], queue: { red: [ready, item("AB-1: web", { state: "blocked", blockedOn, tsCreated: hoursAgo(9), tsUpdated: hoursAgo(0.5) })] } });
+  assert.deepEqual([late("dev-api: migration is broken").stage, late("dev-api: migration is broken").blockers.length], ["review", 1]);
+  assert.equal(late("Sam: which header?").waits[0].sinceReady, true);
+});
+
+test("with several PRs, a blocker counts from the oldest READY report", () => {
+  const queue = { red: [item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) }), item("AB-1: hold web", { state: "blocked", blockedOn: "dev-api: migration", tsCreated: hoursAgo(3), tsUpdated: hoursAgo(3) }), item("AB-1 READY: api#3 at fff0001", { tsCreated: hoursAgo(1) })] };
+  assert.deepEqual([only({ prs: [pr(), api], queue }).stage, only({ prs: [pr(), api], queue }).blockers.length], ["review", 1]);
+});
+
+test("a blocker stays while the item it waits for goes on out of sight", () => {
+  const web = item("AB-1: web", { state: "blocked", blockedOn: "qitem-x" });
+  const c = (...others) => only({ prs: [pr()], queue: { red: [web] }, others }).blockers.length;
+  const x = item("x", { qitemId: "qitem-x", state: "handed-off", successors: [{ qitemId: "qitem-y" }] });
+  assert.equal(c(x), 1);
+  assert.equal(c(x, item("y", { qitemId: "qitem-y", state: "in-progress" })), 1);
+  assert.equal(c(x, item("y", { qitemId: "qitem-y", state: "done" })), 0);
+  assert.equal(c(item("x", { qitemId: "qitem-x", closureReason: "superseded", closureTarget: "qitem-z" }), item("z", { qitemId: "qitem-z", state: "pending" })), 1);
+  assert.deepEqual(missingItems({ red: [web] }, [x]), ["qitem-y"]);
+});
+
+test("an item sent to the boss is theirs to answer", () => {
+  const ask = item("AB-1: which column order?", { state: "pending", destinationSession: "human-sam@kernel" });
+  const c = only({ prs: [pr()], queue: { red: [ask, item("AB-1: web", { state: "blocked", blockedOn: ask.qitemId })] } });
+  assert.deepEqual([c.waits.map((w) => w.text), c.blockers.length], [["which column order?"], 0]);
+});
+
+test("a fresh commit is activity", () => {
+  const on = (committedAt) => only({ branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1", committedAt }] } });
+  assert.deepEqual([on(hoursAgo(0.1)).quiet, on(hoursAgo(0.1)).lastAt], [false, hoursAgo(0.1)]);
+  assert.equal(on(hoursAgo(99)).quiet, true);
+  assert.equal(on(undefined).quiet, false);
+});
+
+test("one PR's READY doesn't carry over to another in the same report", () => {
+  for (const s of ["AB-1 READY: api 3 at fff0001. Not ready: web 7 at abc1234", "AB-1 READY: api 3 at fff0001; NOT READY: web 7 at abc1234", "AB-1 READY: api 3 at fff0001; do not merge web 7 at abc1234",
+    "AB-1 READY: api 3 at fff0001; web 7 at abc1234 still in review", "AB-1 READY: api 3 at fff0001, web 7 at abc1234 is blocked on design", "AB-1 READY: api 3 at fff0001; web 7 at abc1234 failed QA", "AB-1 READY: api 3 at fff0001, web 7 at abc1234 in QA"])
+    assert.deepEqual([says(s), says(s, "", api)], [null, "ready"], s);
+  assert.deepEqual([says("AB-1 READY: api 3 at fff0001, web 7 at abc1234"), says("AB-1 READY: api 3 at fff0001, web 7 at abc1234", "", api)], ["ready", "ready"]);
+});
+
+test("a READY with a condition isn't one yet", () => {
+  for (const s of ["AB-1: web 7 READY @abc1234 once the migration lands", "AB-1: web 7 READY, but don't merge: @abc1234 loses data", "AB-1: web 7 READY @abc1234; don't merge yet", "AB-1 READY: web 7 @abc1234, if QA passes"])
+    assert.equal(says(s), null, s);
+});
+
+test("waiting for work that failed or was dropped is still a blocker", () => {
+  for (const state of ["failed", "denied", "canceled"]) {
+    const dep = item("AB-1: schema", { state, destinationSession: "dev-api@red" });
+    const c = only({ prs: [pr()], queue: { red: [dep, item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) }), item("AB-1: web", { state: "blocked", blockedOn: dep.qitemId })] } });
+    assert.deepEqual([c.stage, c.blockers[0]?.text], ["review", `dev-api's part was ${state}: AB-1: schema`.replace("was failed", "failed")]);
+  }
+});
+
+test("a seat waiting for the merge doesn't hold the merge back", () => {
+  const stage = (blockedOn) => only({ prs: [pr()], queue: { red: [item("AB-1 READY: web 7 at abc1234", { tsCreated: hoursAgo(5) }), item("AB-1: release", { state: "blocked", blockedOn })] } }).stage;
+  for (const on of ["external:merge of web#7", "merge of web 7", "external:merge", "waiting for the merge"]) assert.equal(stage(on), "ready", on);
+  for (const on of ["external:merge of web#9", "dev-api: fix the merge of web#7", "merge conflict in web#7"]) assert.equal(stage(on), "review", on);
+});
+
+test("a short key in a list belongs to the project before it", () => {
+  assert.deepEqual(leadingKeys("AB-1, CD-2/3: x", "(?:AB|CD)-\\d+"), ["AB-1", "CD-2", "CD-3"]);
+});
+
+test("a branch can write the key in lower case", () => {
+  const branches = { red: [{ seat: "dev-web", repo: "acme/web", branch: "feat/ab-1-export" }] };
+  const c = only({ branches, prs: [pr({ title: "Add export", branch: "feat/ab-1-export" })] });
+  assert.deepEqual([c.key, c.seats, c.prs.length], ["AB-1", ["dev-web"], 1]);
+  // A pattern for any project can't tell a key from a word like this.
+  const any = { ...team(), issues: "[A-Z]+-\\d+" };
+  assert.deepEqual(deriveBoard({ teams: [any], queue: {}, prs: [], boss: "Sam", now: NOW, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "fix-2-columns" }] } })[0].issues, []);
+});
+
+test("an issue taken up again after its merge is being built", () => {
+  const at = (h, o) => board({ prs: [pr({ state: "merged", mergedAt: hoursAgo(h) })], queue: { red: [item("AB-1: regression, redo", { state: "in-progress", destinationSession: "dev-web@red", ...o })] } })[0].issues[0]?.stage;
+  assert.deepEqual([at(240), at(48)], ["building", "building"]);
+  assert.equal(at(0.5), "done"); // from before the merge: its last steps
+  assert.equal(at(240, { state: "blocked", blockedOn: "dev-api: schema" }), "building");
+});
+
+test("a caveat in brackets, a question or a request isn't a READY", () => {
+  for (const s of ["AB-1 READY: web#7 at abc1234 (do not merge: loses data)", "AB-1 READY: web#7 at abc1234 (not ready until QA passes)", "AB-1: web 7 READY @abc1234 (after api 3 merges)",
+    "AB-1: is web#7 READY at abc1234?", "AB-1: confirm web#7 READY at abc1234", "AB-1: rejected web#7 READY at abc1234", "AB-1: web 7 READY @abc1234 after the migration lands", "AB-1: web 7 READY @abc1234 assuming QA passes", "AB-1 READY? web#7 at abc1234"])
+    assert.equal(says(s), null, s);
+  for (const s of ["AB-1 READY: web#7 at abc1234, withdrawal limits enforced", "AB-1 READY: web#7 at abc1234, revoked tokens return 401", "AB-1: web 7 READY @abc1234 (merge after 5, never signs anyone out)"])
+    assert.equal(says(s), "ready", s);
+  assert.equal(says("AB-1: withdrawal limits QA passed", "", pr(), [before]), "ready");
+});
+
+test("only this issue's own merge is no blocker, and only before it", () => {
+  const c = (blockedOn, prs = [pr()]) => only({ prs, queue: { red: [item("AB-1 READY: web 7 at abc1234", { tsCreated: hoursAgo(5) }), item("AB-1: release", { state: "blocked", blockedOn })] } });
+  for (const on of ["external:web#7-merge", "web#7 merge", "external:merge of AB-1", "merge of web#7; then deploy"]) assert.equal(c(on).stage, "ready", on);
+  for (const on of ["external:merge of AB-5", "release of the payments service", "external:web#9-merge"]) assert.deepEqual([c(on).stage, c(on).blockers.length], ["review", 1], on);
+  assert.equal(c("external:merge", []).blockers.length, 1);
+  assert.equal(c("external:deploy approval from ops", [pr({ state: "merged", mergedAt: hoursAgo(3) })]).blockers.length, 1);
+});
+
+test("a note to the lead or a question for the boss doesn't reopen a merged issue", () => {
+  const c = (o) => only({ prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })], queue: { red: [item("AB-1: rotate the key", { state: "pending", ...o })] } });
+  assert.equal(c({}).stage, "done"); // to pm-lead
+  const asked = c({ destinationSession: "human-sam@kernel" });
+  assert.deepEqual([asked.stage, asked.waits.map((w) => w.text)], ["done", ["rotate the key"]]);
+  assert.equal(c({ destinationSession: "dev-web@red" }).stage, "building");
+});
+
+test("checks that gave no result aren't a pass", () => {
+  assert.equal(checksOf([{ conclusion: "STALE" }]), "pending");
+  assert.equal(checksOf([{ conclusion: "SKIPPED" }, { conclusion: "NEUTRAL" }]), null);
+  assert.equal(checksOf([{ conclusion: "SUCCESS" }, { conclusion: "SKIPPED" }]), "passing");
+});
+
+test("READY with a hyphen, a condition before it or a hold after it isn't one", () => {
+  for (const s of ["AB-1 NOT-READY: web 7 at abc1234", "AB-1 REVIEW-READY: web 7 at abc1234", "AB-1: once api 3 merges, web 7 READY at abc1234", "AB-1: if QA passes, READY: web 7 at abc1234", "AB-1: pending design sign-off, web 7 READY @abc1234",
+    "AB-1 READY: web 7 at abc1234. Hold the merge", "AB-1 READY: web 7 at abc1234. Merge only after api 3", "AB-1 READY: web 7 at abc1234; needs QA first", "AB-1 READY: web 7 at abc1234\nBlocked on legal"])
+    assert.equal(says(s, "", pr(), s.includes("Hold") ? [before] : []), null, s);
+  assert.equal(says("AB-1 - READY: web 7 at abc1234. Decision before merge: wording"), "ready");
+});
+
+test("a READY report that was denied or canceled is no report", () => {
+  const c = (o) => only({ prs: [pr()], queue: { red: [item("AB-1 READY: web 7 at abc1234", o)] } }).stage;
+  assert.deepEqual([c({ state: "denied" }), c({ state: "canceled" }), c({ closureReason: "canceled" }), c({ state: "pending" })], ["review", "review", "review", "ready"]);
+});
+
+test("the commit in the summary is the one that counts", () => {
+  assert.equal(says("AB-1 READY: web 7 at 9999aaa", "pushed since: abc1234 not reviewed by anyone"), "changed");
+  assert.equal(says("AB-1: api 3 @fff0001 + web 7 READY", "web at abc1234"), "ready");
+});
+
+test("a boss's name that starts a seat's name isn't the boss", () => {
+  const c = (boss, blockedOn) => only({ boss, prs: [pr()], queue: { red: [item("AB-1: x", { state: "blocked", blockedOn })] } });
+  assert.deepEqual([c("Dev", "dev-api: the migration is broken").blockers.length, c("Dev", "Dev: pick").waits.length, c("Sam", "human-readable names: dev-api").blockers.length], [1, 1, 1]);
+  assert.equal(only({ boss: "PM", queue: { red: [item("AB-1: x", { state: "pending" })] } }).waits.length, 0);
+});
+
+test("an item without a summary goes by its text's first line", () => {
+  const c = only({ prs: [pr()], queue: { red: [item("", { state: "blocked", blockedOn: "Sam: pick a header", body: "\n# AB-1: two questions\nmore" })] } });
+  assert.deepEqual([c.waits.length, c.latest.summary], [1, "AB-1: two questions"]);
+});
+
+test("a short project pattern isn't read into branch names, and #12 links to issue 12", () => {
+  const t = { ...team(), issues: "[A-Z]{2,3}-\\d+" };
+  assert.deepEqual(deriveBoard({ teams: [t], queue: {}, prs: [], boss: "Sam", now: NOW, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "fix-2-columns" }] } })[0].issues, []);
+  const gh = { ...team(), issues: "#\\d+", url: "https://git.example/issues/{key}" };
+  assert.equal(deriveBoard({ teams: [gh], queue: { red: [item("#12: fix")] }, prs: [], branches: {}, boss: "Sam", now: NOW })[0].issues[0].url, "https://git.example/issues/12");
+});

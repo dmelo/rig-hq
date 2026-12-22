@@ -130,3 +130,29 @@ test("screenVerdict reads Codex too", () => {
   assert.equal(screenVerdict(CODEX_WORKING, "node"), "alive");
   assert.equal(screenVerdict("random output\nno box here", "node"), "unknown");
 });
+
+// A background agent's permission prompt: the reconciled state says "working,
+// nothing pending" while the daemon's own look at the pane sees the prompt.
+const disputedNode = { runtime: "claude-code", canonicalSessionName: "dev-web@demo", lifecycleState: "running", startupStatus: "ready",
+  activityState: { display: "working", needsInput: { count: 0, reason: null } },
+  agentActivity: { state: "needs_input", reason: "selection_prompt", evidenceSource: "pane_heuristic" } };
+const agentPrompt = [" Bash command · from the code-review agent", " Do you want to proceed?", " ❯ 1. Yes", "   2. No", " esc to cancel"].join("\n");
+
+test("a prompt the reconciled state missed shows as needs you when it is on the screen", () => {
+  assert.equal(needsScreen(disputedNode), true);
+  const s = seatState(disputedNode, { text: agentPrompt, command: "node" });
+  assert.deepEqual([s.state, s.reason], ["needs_input", "selection_prompt"]);
+});
+
+test("a prompt that is no longer on the screen doesn't stick", () => {
+  const typing = ["────────────────────", "❯ ", "────────────────────", "  esc to interrupt"].join("\n");
+  assert.equal(seatState(disputedNode, { text: typing, command: "node" }).state, "running");
+  assert.equal(seatState(disputedNode, null).state, "running"); // no screen to check: believe the daemon
+});
+
+test("agent text that reads like a prompt isn't one when the input box is back", () => {
+  const dismissed = ["● Do you want to ship this today?", "  1. Yes, 2. No", "────────────────────", "❯ ", "────────────────────", "  ? for shortcuts"].join("\n");
+  assert.equal(seatState(disputedNode, { text: dismissed, command: "node" }).state, "running");
+  const second = agentPrompt.replace("❯ 1. Yes", "  1. Yes").replace("  2. No", "❯ 2. No");
+  assert.equal(seatState(disputedNode, { text: second, command: "node" }).state, "needs_input");
+});

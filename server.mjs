@@ -13,6 +13,7 @@
 //   RIG_HQ_SCREENS (default on)                    "off" hides seat screens (they show whatever the agent printed)
 //   RIG_HQ_INPUT (default off)                     "on" lets the page type into seats (needs screens on)
 //   RIG_HQ_ALLOWED_HOSTS                           extra Host names to accept, comma-separated (e.g. a reverse-proxy name)
+//   RIG_HQ_BOARD (default ~/.config/rig-hq/board.json)  the work board's config; no file, no board
 //   DEMO=1 or --demo                               invented rigs, no daemon needed
 
 import http from "node:http";
@@ -22,8 +23,9 @@ import { hostname, networkInterfaces } from "node:os";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { needsScreen, seatState } from "./seat-state.mjs";
+import { isDisputed, needsScreen, seatState } from "./seat-state.mjs";
 import { asksFrom } from "./asks.mjs";
+import { boardReader, CONFIG_PATH, readConfig } from "./board-source.mjs";
 
 const PORT = Number(process.env.PORT ?? 7480);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -50,20 +52,21 @@ const clients = new Set();
 // when the host is busy; a slow answer is still better than none.
 const READ_TIMEOUT_MS = 30000;
 const isTimeout = (e) => e?.name === "TimeoutError" || e?.name === "AbortError";
-async function getJson(path) {
-  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+async function getJson(path, timeout = READ_TIMEOUT_MS) {
+  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(timeout) });
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
   return res.json();
 }
 
 // Working, idle or "needs you": see seat-state.mjs. A flagged seat whose
 // hooks don't vouch for it is judged from its screen, read here (plain text,
-// no colours) at most once per SCREEN_CHECK_MS per seat.
+// no colours) at most once per SCREEN_CHECK_MS per seat; for a prompt the daemon
+// is in two minds about, at every read of its rig.
 const SCREEN_CHECK_MS = 20000;
 const screenCache = new Map(); // session -> { at, screen }
-async function screenOf(session) {
+async function screenOf(session, maxAge = SCREEN_CHECK_MS) {
   const hit = screenCache.get(session);
-  if (hit && Date.now() - hit.at < SCREEN_CHECK_MS) return hit.screen;
+  if (hit && Date.now() - hit.at < maxAge) return hit.screen;
   let screen = null;
   try {
     const target = `=${session}:`;
@@ -147,9 +150,11 @@ async function pump() {
   }
 }
 
+const cwdOf = new Map(); // session -> its working folder (for the work board; not sent to the page)
 async function seatsOf(nodes) {
   const agents = nodes.filter((n) => n.nodeKind === "agent");
-  const screens = await Promise.all(agents.map((n) => (needsScreen(n) ? screenOf(n.canonicalSessionName) : null)));
+  for (const n of agents) if (n.cwd) cwdOf.set(n.canonicalSessionName, n.cwd);
+  const screens = await Promise.all(agents.map((n) => (needsScreen(n) ? screenOf(n.canonicalSessionName, isDisputed(n) ? 0 : undefined) : null)));
   return agents
     .map((n, i) => ({
       session: n.canonicalSessionName,
@@ -244,6 +249,36 @@ async function readAsks() {
       broadcast({ kind: "state", state });
     }
   } catch { /* keep the last list */ } finally { asksBusy = false; }
+}
+
+// --------------------------------------------------------------- work board
+
+// Which issues each team has in flight (rules in board.mjs, reads in
+// board-source.mjs), read every BOARD_MS while a page is open. The config is
+// read each time, so an edit shows up without a restart.
+const BOARD_MS = 120000, BOARD_RETRY_MS = 15000, BOARD_RETRIES = 3;
+let board = null; // null: no config, no board
+let boardBusy = false, boardAt = 0, boardRetry = null, boardRetries = 0;
+const readBoard = boardReader({
+  getJson, boss: BOSS,
+  folders: () => Object.fromEntries(state.rigs.map((r) => [r.name,
+    r.seats.filter((s) => cwdOf.has(s.session)).map((s) => ({ seat: s.seat, cwd: cwdOf.get(s.session) }))])),
+});
+async function refreshBoard() {
+  if (boardBusy) return;
+  boardBusy = true;
+  boardAt = Date.now();
+  try {
+    const teams = await readConfig();
+    board = teams && await readBoard(teams);
+    // GitHub is still working out conflicts: ask again soon, a few times.
+    boardRetries = board?.unsure ? boardRetries + 1 : 0;
+    clearTimeout(boardRetry);
+    if (boardRetries > 0 && boardRetries <= BOARD_RETRIES) boardRetry = setTimeout(() => { if (watching()) refreshBoard(); }, BOARD_RETRY_MS);
+  } catch (e) {
+    board = { teams: board?.teams ?? [], updatedAt: board?.updatedAt ?? null, stale: [], error: `${CONFIG_PATH}: ${String(e.message ?? e)}` };
+  } finally { boardBusy = false; }
+  broadcast({ kind: "board", board });
 }
 
 // ----------------------------------------------------------------- rig send
@@ -555,7 +590,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname === "/api/stream") {
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-    res.write(`data: ${JSON.stringify({ kind: "hello", state, history, token: state.input ? INPUT_TOKEN : null })}\n\n`);
+    res.write(`data: ${JSON.stringify({ kind: "hello", state, history, board, token: state.input ? INPUT_TOKEN : null })}\n\n`);
     const first = !watching();
     clients.add(res);
     req.on("close", () => clients.delete(res));
@@ -563,6 +598,7 @@ const server = http.createServer(async (req, res) => {
       if (Date.now() - lastFull >= RIG_MIN_MS) fullDue = true;
       schedule();
       pollOutboxes({ all: true });
+      if (Date.now() - boardAt >= BOARD_MS) ready.then(refreshBoard);
     }
     return;
   }
@@ -600,13 +636,14 @@ setInterval(() => broadcast({ kind: "ping" }), 25000); // keeps proxies from clo
 server.listen(PORT, HOST, () => console.log(`rig-hq on http://${HOST}:${PORT} (${DEMO ? "demo mode" : `daemon ${DAEMON}`})`));
 if (DEMO) {
   const { startDemo } = await import("./demo.mjs");
-  startDemo({ state, history, broadcast, HISTORY });
+  board = startDemo({ state, history, broadcast, HISTORY });
   markReady();
 } else {
   // One read at start, watched or not, so seat screens and input know the seats.
-  pump().then(() => pollOutboxes({ all: true })).then(readAsks);
+  pump().then(() => pollOutboxes({ all: true })).then(readAsks).then(refreshBoard);
   setInterval(() => { if (watching()) markFull(); }, FULL_MS);
   setInterval(() => { if (watching()) readAsks(); }, ASKS_MS);
+  setInterval(() => { if (watching()) refreshBoard(); }, BOARD_MS);
   setInterval(() => { if (watching()) pollOutboxes(); }, OUTBOX_MS);
   follow();
 }

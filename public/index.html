@@ -14,6 +14,10 @@
     <canvas id="office"></canvas>
     <div id="tip" hidden></div>
     <div id="banner" hidden></div>
+    <div id="board" role="dialog" aria-label="Work board" hidden>
+      <header><b>Work board</b><span id="board-note"></span><button id="board-close" title="Close (Esc)">×</button></header>
+      <div id="board-body"></div>
+    </div>
     <div id="pane" hidden>
       <header><b id="pane-title"></b><span id="pane-note">view only</span><button id="pane-close" title="Close (Esc)">×</button></header>
       <div id="term"></div>
@@ -44,6 +48,7 @@
     <header>
       <h1>Rig HQ</h1>
       <p id="status">connecting…</p>
+      <button id="board-open" hidden></button>
     </header>
     <div id="legend">
       <span><i class="dot run"></i>working</span>
@@ -62,6 +67,7 @@
   </aside>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@6.0.0/lib/xterm.js"></script>
+<script src="layout.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

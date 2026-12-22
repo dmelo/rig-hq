@@ -76,3 +76,43 @@ li .what { color: var(--muted); display: block; margin-top: 2px; overflow-wrap: 
 #pane-compose { display: flex; gap: 6px; }
 #pane-text { flex: 1; resize: none; background: #101217; color: #e8e6df; border: 1px solid #3a3f4b; font: 12px ui-monospace, "JetBrains Mono", Menlo, monospace; padding: 5px 7px; }
 #pane-text:focus { outline: 1px solid #68b; }
+#board-open { margin-top: 10px; width: 100%; background: none; color: var(--ink); border: 1px solid var(--line); font: inherit; font-size: 12px; padding: 5px 8px; text-align: left; cursor: pointer; }
+#board-open:hover { border-color: var(--accent); }
+#board { position: fixed; z-index: 4; left: 50%; top: 5vh; transform: translateX(-50%); width: min(1500px, 96vw); height: 90vh; display: flex; flex-direction: column; background: var(--bg); border: 1px solid var(--line); box-shadow: 0 10px 40px #000a; }
+#board[hidden], #board-open[hidden] { display: none; }
+#board header { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+#board header b { flex: 1; }
+#board-note { color: var(--muted); font-size: 12px; }
+#board-close { background: none; border: 0; color: inherit; font: inherit; font-size: 20px; line-height: 1; cursor: pointer; padding: 0 4px; }
+#board-body { flex: 1; min-height: 0; overflow: auto; padding: 0 12px 12px; }
+#board .grid { display: grid; grid-template-columns: 90px repeat(4, minmax(0, 1fr)); gap: 0 10px; }
+#board .grid > div:first-child, #board h3 { position: sticky; top: 0; z-index: 1; background: var(--bg); }
+#board h3 { margin: 0; padding: 10px 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
+#board h4 { margin: 0; padding: 12px 6px 0 8px; font-size: 13px; border-top: 1px solid var(--line); border-left: 3px solid var(--team); overflow-wrap: anywhere; }
+#board section { border-top: 1px solid var(--line); padding: 10px 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+#board article { background: var(--panel); border: 1px solid var(--line); padding: 7px 9px; cursor: pointer; overflow-wrap: anywhere; font-size: 12px; }
+#board article:hover, #board article:focus-visible { border-color: var(--accent); outline: none; }
+#board article.ready { border-color: var(--run); }
+#board article.blocked { border-color: var(--need); }
+#board .top { display: flex; justify-content: space-between; gap: 8px; }
+#board .top span, #board .note { color: var(--muted); font-size: 11px; }
+#board .title, #board .why { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+#board .open .title, #board .open .why { display: block; }
+#board .why { margin-top: 4px; }
+#board .why.blocked { color: var(--need); }
+#board .why.you { color: var(--accent); }
+#board a { color: inherit; text-underline-offset: 2px; }
+#board .more { margin-top: 8px; border-top: 1px solid var(--line); cursor: text; }
+#board .more p { margin: 6px 0 0; }
+#board .more li { padding: 4px 0 0; border: 0; cursor: text; }
+#board .more li:hover { background: none; }
+#board .more li span, #board .more i { color: var(--muted); }
+#board .toggle { text-align: left; margin: 0; background: none; border: 0; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; text-decoration: underline; padding: 4px 0; }
+#board .loose { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 6px; }
+@media (prefers-color-scheme: light) { #board .why.you, #asks li .who { color: #8a5a00; } }
+@media (max-width: 760px) {
+  #board .grid { display: block; }
+  #board .grid > div:first-child, #board h3, #board section:empty { display: none; }
+  #board h4 { margin-top: 12px; padding: 8px; }
+  #board section::before { content: attr(data-stage); color: var(--muted); font-size: 12px; }
+}

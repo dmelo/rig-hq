@@ -24,6 +24,28 @@ const BACKS = [
   "Ready: screenshots of every changed page in the review",
 ];
 
+// The work board, one invented issue for each thing a card can say.
+function demoBoard() {
+  const ago = (h) => new Date(Date.now() - h * 3600e3).toISOString();
+  const pr = (repo, number, o = {}) => ({ repo, number, url: `https://github.com/example/${repo}/pull/${number}`, title: "", state: "open", draft: false, checks: "passing", conflict: false, mergedAt: null, declared: null, ...o });
+  const card = (key, stage, title, h, o = {}) => ({ key, also: [], stage, url: null, title, prs: [], ready: { of: 0, count: 0 }, blockers: [], waits: [], quiet: false, lastAt: ago(h), seats: [], branches: [], latest: null, ...o });
+  const merged = (repo, n, h) => pr(repo, n, { state: "merged", mergedAt: ago(h) });
+  return { updatedAt: new Date().toISOString(), stale: [], error: null, teams: [
+    { rig: "acme-web", issues: [
+      card("WEB-142", "ready", "Pagination on /orders", 1, { prs: [pr("web", 42, { declared: "ready" }), pr("api", 88, { declared: "ready" })], ready: { of: 2, count: 2 }, latest: { from: "orch-lead", to: "pm-lead", at: ago(1), summary: "WEB-142 READY: web#42 at 1a2b3c4, api#88 at 5d6e7f8" } }),
+      card("WEB-150", "review", "CSV export", 2, { prs: [pr("api", 91, { checks: "failing" }), pr("web", 45, { declared: "ready" })], ready: { of: 2, count: 1 }, blockers: [{ text: "CI failing in api#91", from: "GitHub", since: null }], waits: [{ you: true, text: "decide the CSV column order", from: "pm-lead", since: ago(3) }] }),
+      card("WEB-153", "building", "Move the settings page to the new form library", 1, { seats: ["dev-web"], branches: [{ seat: "dev-web", repo: "web", branch: "WEB-153" }] }),
+      card("WEB-138", "done", "Retry with backoff in the webhook sender", 30, { prs: [merged("api", 85, 30)], waits: [{ you: true, text: "check the retry rate in production", from: "pm-lead", since: ago(20) }] }),
+      card("WEB-131", "done", "Fix the flaky login test", 60, { prs: [merged("web", 39, 60)] }),
+    ] },
+    { rig: "data-pipeline", issues: [
+      card("DATA-77", "building", "Stream the report instead of buffering it", 1, { seats: ["dev-etl"], blockers: [{ text: "waiting on dev-ml: feature schema", from: "dev-etl", since: ago(5) }] }),
+      card("DATA-70", "review", "Backfill June", 52, { prs: [pr("pipeline", 12, { declared: "changed" })], ready: { of: 1, count: 0 }, quiet: true }),
+    ] },
+    { rig: "mobile", issues: [card("MOB-9", "review", "Biometric lock", 4, { prs: [pr("app", 31)], ready: { of: 1, count: 0 } })] },
+  ] };
+}
+
 const pick = (a) => a[Math.floor(Math.random() * a.length)];
 
 export function startDemo({ state, history, broadcast, HISTORY }) {
@@ -89,4 +111,5 @@ export function startDemo({ state, history, broadcast, HISTORY }) {
     setTimeout(talk, 4000 + Math.random() * 6000);
   };
   setTimeout(talk, 3000);
+  return demoBoard();
 }
