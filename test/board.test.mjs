@@ -749,3 +749,24 @@ test("bare numbers go on a list of PRs, but aren't any count", () => {
   assert.deepEqual(named("Old web PRs: #7 and #8 can close"), ["my-web#7", "my-web#8"]);
   assert.deepEqual(named("web#7, 8 checks left"), ["my-web#7"]);
 });
+
+test("a condition the lead gave stays on a ready card", () => {
+  const ready = (body) => item("web#7 BOTH READY (abc1234)", { body, tsCreated: hoursAgo(9), tsUpdated: hoursAgo(9) });
+  const then = (body, ...later) => prBoard({ queue: { red: [ready(body), ...later.map(([s, b], n) => item(s, { body: b, tsCreated: hoursAgo(8 - n), tsUpdated: hoursAgo(8 - n) }))] }, prs: [webPr(), webPr({ number: 6, url: "w6", branch: "b6" }), apiPr()] }).issues.find((c) => c.key === "my-web#7");
+  // in the report's own text
+  assert.deepEqual([then("Green. It ships with my-api#3, which is Fix first. Hold #3.").stage, then("Green. It ships with my-api#3, which is Fix first. Hold #3.").then], ["ready", "It ships with my-api#3, which is Fix first."]);
+  assert.equal(then("Green. my-web#7 goes together with my-api#3.").then, "my-web#7 goes together with my-api#3.");
+  assert.equal(then("Green. my-web#6 ships with my-api#3.").then, null);
+  // a neutral word later doesn't replace it, and is shown too
+  const c = then("", ["Merged api#3", "my-web#7 merges after Sam publishes that release."], ["Merged api#3 too", "my-web#7 is fine as it is."]);
+  assert.equal(c.then, "my-web#7 merges after Sam publishes that release. … my-web#7 is fine as it is.");
+  assert.equal(then("", ["Merged api#3", "my-web#7 merges after that."], ["web#7: thanks, noted", ""]).then, "my-web#7 merges after that.");
+  // a list of bare numbers
+  assert.equal(then("", ["api#3 merged", "web PRs 6, 7 merge after the release."]).then, "web PRs 6, 7 merge after the release.");
+  assert.equal(then("", ["Order for the web side of this release, as agreed: web 6, 7 not READY", ""]).stage, "review");
+});
+
+test("a remark inside a list of pull requests doesn't end it", () => {
+  const keys = prBoard({ queue: { red: [item("Old web PRs: #7 and #8 superseded (suggest closing), #9 (push) held for Sam", { state: "blocked", blockedOn: "external:sam" })] }, prs: [7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) }).issues.filter((c) => c.waits.length).map((c) => c.key).sort();
+  assert.deepEqual(keys, ["my-web#7", "my-web#8", "my-web#9"]);
+});
