@@ -438,10 +438,10 @@ test("an issue taken up again after its merge is being built", () => {
 });
 
 test("a caveat in brackets, a question or a request isn't a READY", () => {
-  for (const s of ["AB-1 READY: web#7 at abc1234 (do not merge: loses data)", "AB-1 READY: web#7 at abc1234 (not ready until QA passes)", "AB-1: web 7 READY @abc1234 (after api 3 merges)",
+  for (const s of ["AB-1 READY: web#7 at abc1234 (do not merge: loses data)", "AB-1 READY: web#7 at abc1234 (not ready until QA passes)", "AB-1: web 7 READY @abc1234 (after api 3 merges)", "AB-1: web 7 READY @abc1234 (merge after 5, then retarget to main)",
     "AB-1: is web#7 READY at abc1234?", "AB-1: confirm web#7 READY at abc1234", "AB-1: rejected web#7 READY at abc1234", "AB-1: web 7 READY @abc1234 after the migration lands", "AB-1: web 7 READY @abc1234 assuming QA passes", "AB-1 READY? web#7 at abc1234"])
     assert.equal(says(s), null, s);
-  for (const s of ["AB-1 READY: web#7 at abc1234, withdrawal limits enforced", "AB-1 READY: web#7 at abc1234, revoked tokens return 401", "AB-1: web 7 READY @abc1234 (merge after 5, never signs anyone out)"])
+  for (const s of ["AB-1 READY: web#7 at abc1234, withdrawal limits enforced", "AB-1 READY: web#7 at abc1234, revoked tokens return 401", "AB-1: web 7 READY @abc1234 (never signs anyone out)"])
     assert.equal(says(s), "ready", s);
   assert.equal(says("AB-1: withdrawal limits QA passed", "", pr(), [before]), "ready");
 });
@@ -501,4 +501,331 @@ test("a short project pattern isn't read into branch names, and #12 links to iss
   assert.deepEqual(deriveBoard({ teams: [t], queue: {}, prs: [], boss: "Sam", now: NOW, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "fix-2-columns" }] } })[0].issues, []);
   const gh = { ...team(), issues: "#\\d+", url: "https://git.example/issues/{key}" };
   assert.equal(deriveBoard({ teams: [gh], queue: { red: [item("#12: fix")] }, prs: [], branches: {}, boss: "Sam", now: NOW })[0].issues[0].url, "https://git.example/issues/12");
+});
+
+// A team with no issue tracker: its cards are its pull requests.
+const [prTeam] = parseConfig({ teams: { red: { repos: ["acme/my-web", "acme/my-api"] } } });
+const webPr = (o = {}) => pr({ repo: "acme/my-web", title: "Add export", branch: "feat/export", base: "main", ...o });
+const apiPr = (o = {}) => webPr({ repo: "acme/my-api", number: 3, url: "https://github.com/acme/my-api/pull/3", title: "Export endpoint", branch: "feat/export-api", head: "fff0001" + "0".repeat(33), ...o });
+const prBoard = (o) => board({ teams: [prTeam], ...o })[0];
+const stages = (o) => Object.fromEntries(prBoard(o).issues.map((c) => [c.key, c.stage]));
+
+test("without issue keys, a team's pull requests are its cards", () => {
+  const { issues: [c] } = prBoard({ queue: { red: [item("web#7: add an export")] }, prs: [webPr()] });
+  assert.deepEqual([c.key, c.title, c.url, c.stage], ["my-web#7", "Add export", webPr().url, "review"]);
+});
+
+test("a PR is named by its repo or the last part of it, and in lists", () => {
+  const named = (s) => prBoard({ queue: { red: [item(s)] }, prs: [webPr(), webPr({ number: 8, url: "w8", branch: "b8" }), apiPr()] }).issues.map((c) => c.key).sort();
+  assert.deepEqual(named("Review my-web#7 (small)"), ["my-web#7"]);
+  assert.deepEqual(named("Both READY: my-web#7, #8 and api#3"), ["my-api#3", "my-web#7", "my-web#8"]);
+  assert.deepEqual(named("web#7/8 merged"), ["my-web#7", "my-web#8"]);
+  assert.deepEqual(named("web#7 (abc1234) + #8 (fff0001) up"), ["my-web#7", "my-web#8"]);
+  assert.deepEqual(named("web#7, 3 checks left"), ["my-web#7"]);
+  assert.deepEqual(named("web#7 at abc1234 handles the 409 from api#3"), ["my-web#7"]);
+  assert.deepEqual(named("List skipped rows (after api#3)"), []);
+  assert.deepEqual(named("After api#3: web#7 goes"), ["my-web#7"]);
+  assert.deepEqual(named("other-web#7: not ours"), []);
+  assert.deepEqual(named("web#70: no such PR"), []);
+});
+
+test("both reviewers READY, with the commit in brackets, is a report", () => {
+  const stage = (...s) => stages({ queue: { red: s.map((x, i) => item(x, { tsCreated: hoursAgo(9 - i) })) }, prs: [webPr(), webPr({ number: 8, url: "w8", branch: "b8", head: "eee0001" + "0".repeat(33) })] })["my-web#7"];
+  assert.equal(stage("web#7 BOTH READY (abc1234); merge before #8"), "ready");
+  assert.equal(stage("my-web#7 both reviewers READY at abc1234"), "ready");
+  assert.equal(stage("Both READY: web#7 (abc1234), web#8 (eee0001)"), "ready");
+  assert.equal(stage("web#7 BOTH READY (9999aaa)"), "review");
+  assert.equal(stage("web#7 review-rev READY at abc1234"), "review");
+  assert.equal(stage("web#7 BOTH READY (abc1234), after the API release"), "review");
+  assert.equal(stage("web#7 not both READY (abc1234)"), "review");
+  assert.equal(stage("web#7 BOTH READY (abc1234)", "web#7 at abc1234: Fix first, it loses data"), "review");
+  assert.equal(stage("web#7 BOTH READY (abc1234)", "web#8: codex says Fix first"), "ready");
+  assert.equal(stage("web#7 BOTH READY (abc1234); #8 has a codex Fix first"), "ready");
+  assert.equal(stage("web#7 both READY at abc1234; merges after api#3/#4 release"), "review");
+});
+
+test("only the PRs a team works on are cards; the other open ones are counted", () => {
+  const seat = { seat: "dev-web", repo: "acme/my-web", branch: "b9", head: HEAD, committedAt: hoursAgo(300), unmerged: true };
+  const t = prBoard({ branches: { red: [seat] },
+    queue: { red: [item("web#7: go", { tsCreated: hoursAgo(500), tsUpdated: hoursAgo(500) }), item("web#8: go", { state: "blocked", blockedOn: "the design", tsCreated: hoursAgo(500), tsUpdated: hoursAgo(500) })] },
+    prs: [webPr(), webPr({ number: 8, url: "w8", branch: "b8" }), webPr({ number: 9, url: "w9", branch: "b9" }), webPr({ number: 10, url: "w10", branch: "deps/x" }), webPr({ number: 11, url: "w11", branch: "deps/y", state: "closed" })] });
+  assert.deepEqual([t.issues.map((c) => c.key).sort(), t.notShown], [["my-web#8", "my-web#9"], 2]);
+});
+
+test("a draft, or a branch with no PR, is being built", () => {
+  const seat = (o) => ({ seat: "dev-web", repo: "acme/my-web", branch: "fix/login", head: HEAD, committedAt: hoursAgo(1), unmerged: true, ...o });
+  assert.deepEqual(stages({ queue: { red: [item("web#7: go")] }, prs: [webPr({ draft: true })] }), { "my-web#7": "building" });
+  assert.deepEqual(stages({ branches: { red: [seat(), seat({ seat: "dev-api", repo: "acme/my-api" })] } }), { "fix/login": "building" });
+  assert.deepEqual(stages({ branches: { red: [seat({ branch: "main" }), seat({ unmerged: false })] } }), {});
+  const gone = webPr({ branch: "fix/login", state: "merged", mergedAt: hoursAgo(0.5) });
+  assert.deepEqual(stages({ branches: { red: [seat()] }, prs: [gone] }), { "my-web#7": "done" });
+  assert.deepEqual(stages({ branches: { red: [seat()] }, prs: [{ ...gone, mergedAt: hoursAgo(24 * 9) }].map((p) => ({ ...p, head: HEAD })) , }), { "fix/login": "building" });
+  assert.deepEqual(stages({ branches: { red: [seat({ committedAt: hoursAgo(24 * 10) })] }, prs: [{ ...gone, mergedAt: hoursAgo(24 * 9) }] }), {});
+  assert.deepEqual(stages({ branches: { red: [seat({ branch: "develop" })] } }), {});
+});
+
+test("a merged PR stays merged, whatever is said about it later; a closed one is gone", () => {
+  const later = [item("web#7: check it live", { state: "pending", destinationSession: "dev-web@red", tsCreated: hoursAgo(0.1) })];
+  const at = (h) => stages({ queue: { red: later }, prs: [webPr({ state: "merged", mergedAt: hoursAgo(h) })] });
+  assert.deepEqual([at(2), at(24 * 9)], [{ "my-web#7": "done" }, {}]);
+  assert.deepEqual(stages({ queue: { red: later }, prs: [webPr({ state: "closed" })] }), {});
+});
+
+test("a PR stacked on another open one waits for it", () => {
+  const ready = [item("web#8 READY at eee0001"), item("web#7: go")], top = webPr({ number: 8, url: "w8", branch: "b8", base: "feat/export", head: "eee0001" + "0".repeat(33) });
+  const c = (below) => prBoard({ queue: { red: ready }, prs: [top, below] }).issues.find((x) => x.key === "my-web#8");
+  assert.deepEqual([c(webPr()).stage, c(webPr()).blockers.map((b) => b.text)], ["review", ["stacked on my-web#7, which isn't merged"]]);
+  // Both PRs of one issue: they merge together.
+  const one = only({ queue: { red: [item("AB-1 READY: web 7 at abc1234, web 8 at eee0001")] }, prs: [pr({ base: "main" }), pr({ number: 8, url: "w8", base: "AB-1", branch: "AB-1-b", head: "eee0001" + "0".repeat(33) })] });
+  assert.deepEqual([one.stage, one.blockers], ["ready", []]);
+});
+
+test("a wait that only names the boss is told by its item", () => {
+  const c = only({ queue: { red: [item("AB-1: three billing checks before the release", { state: "blocked", blockedOn: "external:sam-decision" })] }, prs: [pr()] });
+  assert.deepEqual(c.waits.map((w) => w.text), ["three billing checks before the release"]);
+});
+
+test("a team with issues and one without can share a repo", () => {
+  const out = board({ teams: [team(), { ...prTeam, rig: "blue", repos: ["acme/web"], issues: parseConfig({ teams: { x: { repos: ["acme/web"] } } })[0].issues }], prs: [pr()],
+    queue: { red: [item("AB-1: go")], blue: [item("web#7: look", { destinationSession: "pm-lead@blue" })] } });
+  assert.deepEqual(out.map((t) => [t.rig, t.issues.map((c) => [c.key, ...c.also])]), [["red", [["AB-1"]]], ["blue", [["web#7"]]]]);
+});
+
+test("a team needs issue keys or repos, and repo names that tell its PRs apart", () => {
+  assert.throws(() => parseConfig({ teams: { red: {} } }), /red needs "issues".* or "repos"/);
+  assert.throws(() => parseConfig({ teams: { red: { issues: 5, repos: ["a/web"] } } }), /red/);
+  assert.throws(() => parseConfig({ teams: { red: { repos: ["a/web"] }, blue: { repos: ["b/web"] } } }), /both.*web/);
+});
+
+// READY at first, then `later`: what the lead's newest word leaves.
+const after = (first, later, { prs, body = "", key = "my-web#7", teams = [prTeam] }) => board({ teams, prs, queue: { red: [item(first, { tsCreated: hoursAgo(3), tsUpdated: hoursAgo(3) }), item(later, { body })] } })[0].issues.find((c) => c.key === key)?.stage;
+
+test("a number in a 'not READY' isn't another PR unless it is one", () => {
+  const issue = (later, teams = [team()], key = "AB-1") => after(`${key} READY: web 7 at abc1234`, later, { key, teams, prs: [pr({ title: `${key}: x`, branch: "x" })] });
+  assert.equal(issue("AB-1: PR #7 is not READY, it loses data"), "review");
+  assert.equal(issue("AB-1 not READY: finding #3 is still open"), "review");
+  assert.equal(issue("AB-1: do not merge #7 yet"), "review");
+  assert.equal(issue("#12 not READY, it loses data", [{ ...team(), issues: "#\\d+" }], "#12"), "review");
+  const other = webPr({ number: 3, url: "w3", branch: "b3" }), prs = [webPr(), other, webPr({ number: 8, url: "w8", branch: "b8", head: "eee0001" + "0".repeat(33) })];
+  assert.equal(after("web#7 BOTH READY (abc1234)", "web#7: codex found a crash; not READY until #3 lands", { prs }), "review");
+  const both = (key) => after("Both READY: web#7 (abc1234), web#8 (eee0001)", "web#7, #8: #7 READY at abc1234; #8 not READY, loses data", { prs, key });
+  assert.deepEqual([both("my-web#7"), both("my-web#8")], ["ready", "review"]);
+});
+
+test("however the PR is written, the lead's 'Fix first' reaches it", () => {
+  const then = (later, body) => after("web#7 BOTH READY (abc1234)", later, { prs: [webPr()], body });
+  for (const s of ["Fix first - my-web 7", "web 7 fix first — delete the wait window", "my-web #7: not READY", "Fix first on web#7: it loses data", "web PR 7: Fix first"]) assert.equal(then(s), "review", s);
+  assert.equal(then("web#7 codex verdict", "web#7 at abc1234: Fix first, it loses data"), "review");
+  assert.equal(then("web#7 BOTH READY (abc1234)", "Codex said Fix first on web#7 at 1111aaa; that is in."), "ready");
+  assert.equal(then("web#7 BOTH READY (abc1234); both Fix first points closed"), "ready");
+  assert.equal(then("web#7 BOTH READY (abc1234); codex still says Fix first"), "review");
+});
+
+test("an item is about the PR it decides on, not the one it waits for", () => {
+  const named = (s) => prBoard({ queue: { red: [item(s)] }, prs: [webPr(), webPr({ number: 8, url: "w8", branch: "b8" }), apiPr()] }).issues.map((c) => c.key).sort();
+  assert.deepEqual(named("Decision on web#7, not api#3: keep v1?"), ["my-web#7"]);
+  assert.deepEqual(named("Blocked on web#7: needs the token"), ["my-web#7"]);
+  assert.deepEqual(named("Stacked on web#7: api#3"), ["my-api#3"]);
+  assert.deepEqual(named("After web#7 and api#3: web#8 goes"), ["my-web#8"]);
+  assert.deepEqual(named("web#7 at abc1234, web#8 at eee0001: both up"), ["my-web#7", "my-web#8"]);
+  assert.deepEqual(named("Sweep web#7..9: rebase"), []);
+  assert.deepEqual(named("web 7: waiting for a decision"), ["my-web#7"]);
+});
+
+test("a PR on the branch of one that closed, or merged, has to move first", () => {
+  const top = webPr({ number: 8, url: "w8", branch: "b8", base: "feat/export", head: "eee0001" + "0".repeat(33) });
+  const c = (below, o) => prBoard({ queue: { red: [item("web#8 READY at eee0001")] }, prs: [{ ...top, ...o }, below] }).issues.find((x) => x.key === "my-web#8");
+  assert.deepEqual([c(webPr({ state: "closed" })).stage, c(webPr({ state: "closed" })).blockers.map((b) => b.text)], ["review", ["still goes into my-web#7's branch, and that PR is closed"]]);
+  assert.equal(c(webPr({ state: "merged", mergedAt: hoursAgo(1) })).stage, "review");
+  assert.equal(c(webPr({ state: "merged", mergedAt: hoursAgo(1) }), { base: "main" }).stage, "ready");
+});
+
+test("a release PR, or one from a fork's main, doesn't hold the others back", () => {
+  const stage = (base, o) => only({ queue: { red: [item("AB-1 READY: web 7 at abc1234")] }, prs: [pr({ base }), pr({ number: 50, url: "w50", title: "Release", branch: base, base: "main", ...o })] }).stage;
+  assert.deepEqual([stage("develop"), stage("main", { fork: true }), stage("trunk-like", { fork: true }), stage("feat/x")], ["ready", "ready", "ready", "review"]);
+});
+
+test("teams don't share a branch's card", () => {
+  const seat = (o) => ({ repo: "acme/my-web", branch: "fix/login", head: HEAD, committedAt: hoursAgo(1), unmerged: true, ...o });
+  const blue = parseConfig({ teams: { blue: { repos: ["acme/other"] } } })[0];
+  const out = board({ teams: [prTeam, blue, team("green")], prs: [pr()], branches: { red: [seat({ seat: "dev-web" }), seat({ seat: "dev-2", branch: "AB-1" })], blue: [seat({ seat: "dev", repo: "acme/other" })] } });
+  assert.deepEqual(out.map((t) => [t.rig, t.issues.map((c) => [c.key, c.seats]).sort()]), [["red", [["AB-1", ["dev-2"]], ["fix/login", ["dev-web"]]]], ["blue", [["fix/login", ["dev"]]]], ["green", []], [null, [["AB-1", []]]]]);
+});
+
+test("every open PR of a seat's branch is a card, and another team's aren't 'not worked on'", () => {
+  const seat = { seat: "dev-web", repo: "acme/my-web", branch: "feat/export", head: HEAD, committedAt: hoursAgo(1), unmerged: true };
+  assert.deepEqual(Object.keys(stages({ branches: { red: [seat] }, prs: [webPr(), webPr({ number: 8, url: "w8", base: "v1" })] })).sort(), ["my-web#7", "my-web#8"]);
+  const out = board({ teams: [prTeam, { ...team("green"), repos: ["acme/my-web"] }], queue: { green: [item("AB-1: go")] }, prs: [webPr({ title: "AB-1: x" })] });
+  assert.equal(out[0].notShown, 0);
+});
+
+test("the lead's word on a PR counts wherever the summary names it", () => {
+  const prs = [webPr(), webPr({ number: 8, url: "w8", branch: "b8", head: "eee0001" + "0".repeat(33) }), apiPr()];
+  const eight = (later, body) => after("web#8 BOTH READY (eee0001)", later, { prs, body, key: "my-web#8" });
+  for (const s of ["web#7 BOTH READY (abc1234); #8 has a codex Fix first", "web#7 both READY; web#8 is also Fix first (hold it)", "web#7 BOTH READY (abc1234); web#8 not READY, it loses data"]) assert.equal(eight(s), "review", s);
+  for (const s of ["web#7 BOTH READY (abc1234); merge before #8", "web#7 not READY until #8 lands", "web#7: Fix first; nothing on #8"]) assert.equal(eight(s), "ready", s);
+  // It is still only filed under the PR it starts with.
+  assert.equal(prBoard({ queue: { red: [item("web#8: go"), item("web#7: wait; #8 is fine", { state: "blocked", blockedOn: "the token" })] }, prs }).issues.find((c) => c.key === "my-web#8").blockers.length, 0);
+});
+
+test("a list may give each PR's commit bare, or a remark in brackets", () => {
+  const prs = [webPr(), webPr({ number: 8, url: "w8", branch: "b8", head: "eee0001" + "0".repeat(33) }), apiPr()];
+  assert.equal(after("api#3 READY at fff0001", "web#7 abc1234 + api#3 fff0001 not READY", { prs, key: "my-api#3" }), "review");
+  assert.deepEqual(stages({ queue: { red: [item("web#7 abc1234 and #8 eee0001 BOTH READY")] }, prs: prs.slice(0, 2) }), { "my-web#7": "ready", "my-web#8": "ready" });
+  assert.deepEqual(Object.keys(stages({ queue: { red: [item("Queue: web 7 + api 3 (landing page), then web 8")] }, prs })).length, 3);
+});
+
+test("'Fix first' is over only when the finding itself is", () => {
+  const then = (later, body) => after("web#7 BOTH READY (abc1234)", later, { prs: [webPr()], body });
+  for (const s of ["a closed account still signs in", "on the closed-account path", "2 of 3 fixed", "double tap is not answered"]) assert.equal(then(`web#7: codex Fix first, ${s}`), "review", s);
+  assert.equal(then("web#7: codex's Fix first is being fixed"), "review");
+  for (const s of ["Fix-first from codex", "needs changes, loses data", "codex requests changes", "on hold", "hold the merge"]) assert.equal(then(`web#7: ${s}`), "review", s);
+  for (const s of ["both Fix first points closed", "codex's Fix first is fixed", "closed the Fix first"]) assert.equal(then(`web#7 BOTH READY (abc1234); ${s}`), "ready", s);
+  for (const b of ["my-web PR 7 is not READY, loses data", "PR 7: Fix first", "https://github.com/acme/my-web/pull/7: Fix first", "Fix first.\n1. loses data", "# Verdict: Fix first"]) assert.equal(then("web#7: codex verdict", b), "review", b);
+});
+
+test("a condition anywhere in a report's brackets holds it", () => {
+  const stage = (s) => stages({ queue: { red: [item(s)] }, prs: [webPr()] })["my-web#7"];
+  for (const s of ["web#7 BOTH READY (abc1234, after api#3)", "web#7 BOTH READY (abc1234; merge after api#3)", "web#7 READY at abc1234 (merge after api#3)"]) assert.equal(stage(s), "review", s);
+  for (const s of ["web#7 BOTH READY (abc1234, CI green)", "web#7 READY at abc1234 (merge before #8)"]) assert.equal(stage(s), "ready", s);
+});
+
+test("a PR into a shared branch isn't held by that branch's old release PR", () => {
+  for (const base of ["qa", "stage", "release-2.0"]) assert.equal(only({ queue: { red: [item("AB-1 READY: web 7 at abc1234")] }, prs: [pr({ base }), pr({ number: 5, url: "w5", title: "Promote", branch: base, base: "main", state: "merged", mergedAt: hoursAgo(50) })] }).stage, "ready", base);
+});
+
+test("a report's condition holds it, in its text too, and so does a later hold", () => {
+  const prs = [webPr(), webPr({ number: 8, url: "w8", branch: "b8" }), apiPr()];
+  const report = (s, body) => stages({ queue: { red: [item(s, { body })] }, prs })["my-web#7"];
+  for (const b of ["Merges only after api#3 is released.", "**Merge:** only after api#3 is released.", "Release order: after a release of the API.", "Do not merge yet.", "Hold #7."]) assert.equal(report("web#7 both READY at abc1234", b), "review", b);
+  for (const b of ["Don't merge web#8 either.", "Merge it before api#3.", "Tested after a clean install."]) assert.equal(report("web#7 both READY at abc1234", b), "ready", b);
+  for (const s of ["ships after api#3", "release after api#3", "goes after api#3", "merge api#3 first", "held for the design"]) assert.equal(report(`web#7 both READY at abc1234; ${s}`), "review", s);
+  for (const s of ["merge web#7 first", "merge it first", "after the merge, check the logs"]) assert.equal(report(`web#7 both READY at abc1234; ${s}`), "ready", s);
+  const then = (later) => after("web#7 BOTH READY (abc1234)", later, { prs });
+  for (const s of ["web#7: hold", "Hold web#7: it loses data", "web#7: hold until the release", "Follow-ups queued; web#7 held for dev-web", "holding web#7 and api#3", "web#7: merge only after api#3", "web#7: wait for api#3", "web#7: changes requested"]) assert.equal(then(s), "review", s);
+  for (const s of ["web#7: approved, merging", "web#7: waiting for Sam's merge", "holding api#3 and web#8", "web#7: headers hold their place now"]) assert.equal(then(s), "ready", s);
+});
+
+test("the order of one issue's own PRs is no reason to wait", () => {
+  const one = (s) => only({ queue: { red: [item(s)] }, prs: [pr(), pr({ repo: "acme/api", number: 3, url: "a3", branch: "AB-1-api", head: "fff0001" + "0".repeat(33) })] }).stage;
+  assert.equal(one("AB-1 READY: web 7 at abc1234, api 3 at fff0001; merge api 3 first"), "ready");
+  assert.equal(one("AB-1 READY: web 7 at abc1234, api 3 at fff0001; merge api 9 first"), "review");
+});
+
+test("a ready card says what the lead said last", () => {
+  const c = prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234), Sam to pick the wording"), item("web#7: a dev's note", { sourceSession: "dev-web@red", destinationSession: "orch-lead@red", tsUpdated: hoursAgo(0.1) })] }, prs: [webPr()] }).issues[0];
+  assert.deepEqual([c.stage, c.said], ["ready", "BOTH READY (abc1234), Sam to pick the wording"]);
+});
+
+test("a branch that merged more than once is a shared one", () => {
+  const stage = (base, ...merged) => only({ queue: { red: [item("AB-1 READY: web 7 at abc1234")] }, prs: [pr({ base }), ...merged.map((n) => pr({ number: n, url: "w" + n, title: "Promote", branch: base, base: "main", state: "merged", mergedAt: hoursAgo(n) }))] }).stage;
+  assert.deepEqual([stage("release", 5), stage("v2", 5), stage("preprod", 5), stage("epic/checkout", 5, 6), stage("epic/checkout", 5)], ["ready", "ready", "ready", "ready", "review"]);
+});
+
+test("a team with one repo can leave its name out", () => {
+  const t = parseConfig({ teams: { red: { repos: ["acme/my-web"] } } });
+  const at = (s) => board({ teams: t, queue: { red: [item(s)] }, prs: [webPr(), webPr({ number: 8, url: "w8", branch: "b8" })] })[0].issues.map((c) => [c.key, c.stage]);
+  assert.deepEqual(at("#7 READY at abc1234"), [["my-web#7", "ready"]]);
+  assert.deepEqual(at("PR 7 READY at abc1234"), [["my-web#7", "ready"]]);
+  assert.deepEqual(at("PRs #7, #8 are up").sort(), [["my-web#7", "review"], ["my-web#8", "review"]]);
+  assert.deepEqual(stages({ queue: { red: [item("#7 READY at abc1234")] }, prs: [webPr()] }), {}); // two repos: whose 7?
+});
+
+test("a ready card also shows what the lead said of the PR in a later message about others", () => {
+  const ready = item("web#7 BOTH READY (abc1234)", { tsCreated: hoursAgo(3), tsUpdated: hoursAgo(3) });
+  const then = (...later) => prBoard({ queue: { red: [ready, ...later] }, prs: [webPr(), apiPr({ state: "merged", mergedAt: hoursAgo(1) })] }).issues.find((c) => c.key === "my-web#7");
+  assert.equal(then().then, null);
+  assert.equal(then(item("Merged api#3; web#7 needs CI")).then, "Merged api#3; web#7 needs CI");
+  const c = then(item("Merged api#3", { body: "# Merged\n\nAll fine. The client PRs (my-web#5/#7) merge after Sam publishes that release. Then rest." }));
+  assert.deepEqual([c.stage, c.said, c.then], ["ready", "BOTH READY (abc1234)", "The client PRs (my-web#5/#7) merge after Sam publishes that release."]);
+  assert.equal(then(item("Merged api#3; web#7 is odd", { sourceSession: "dev-web@red", destinationSession: "orch-lead@red" })).then, null);
+  assert.equal(then(item("api#3 went out", { body: "web#7 is next", tsCreated: hoursAgo(5) })).then, null);
+});
+
+test("bare numbers go on a list of PRs, but aren't any count", () => {
+  const named = (s) => prBoard({ queue: { red: [item(s)] }, prs: [webPr(), webPr({ number: 8, url: "w8", branch: "b8" }), webPr({ number: 9, url: "w9", branch: "b9" }), apiPr()] }).issues.map((c) => c.key).sort();
+  assert.deepEqual(named("Queue: api 3 (landing page), then web 7, 8, 9. All green"), ["my-api#3", "my-web#7", "my-web#8", "my-web#9"]);
+  assert.deepEqual(named("Are the old my-web PRs 7, 8 still live?"), ["my-web#7", "my-web#8"]);
+  assert.deepEqual(named("Old web PRs: #7 and #8 can close"), ["my-web#7", "my-web#8"]);
+  assert.deepEqual(named("web#7, 8 checks left"), ["my-web#7"]);
+});
+
+test("a condition the lead gave stays on a ready card", () => {
+  const ready = (body) => item("web#7 BOTH READY (abc1234)", { body, tsCreated: hoursAgo(9), tsUpdated: hoursAgo(9) });
+  const then = (body, ...later) => prBoard({ queue: { red: [ready(body), ...later.map(([s, b], n) => item(s, { body: b, tsCreated: hoursAgo(8 - n), tsUpdated: hoursAgo(8 - n) }))] }, prs: [webPr(), webPr({ number: 6, url: "w6", branch: "b6" }), apiPr()] }).issues.find((c) => c.key === "my-web#7");
+  // in the report's own text
+  assert.deepEqual([then("Green. It ships with my-api#3, which is Fix first. Hold #3.").stage, then("Green. It ships with my-api#3, which is Fix first. Hold #3.").then], ["ready", "It ships with my-api#3, which is Fix first."]);
+  assert.equal(then("Green. my-web#7 goes together with my-api#3.").then, "my-web#7 goes together with my-api#3.");
+  assert.equal(then("Green. my-web#6 ships with my-api#3.").then, null);
+  // a neutral word later doesn't replace it, and is shown too
+  const c = then("", ["Merged api#3", "my-web#7 merges after Sam publishes that release."], ["Merged api#3 too", "my-web#7 is fine as it is."]);
+  assert.equal(c.then, "my-web#7 merges after Sam publishes that release. … my-web#7 is fine as it is.");
+  assert.equal(then("", ["Merged api#3", "my-web#7 merges after that."], ["web#7: thanks, noted", ""]).then, "my-web#7 merges after that.");
+  // a list of bare numbers
+  assert.equal(then("", ["api#3 merged", "web PRs 6, 7 merge after the release."]).then, "web PRs 6, 7 merge after the release.");
+  assert.equal(then("", ["Order for the web side of this release, as agreed: web 6, 7 not READY", ""]).stage, "review");
+});
+
+test("a remark inside a list of pull requests doesn't end it", () => {
+  const keys = prBoard({ queue: { red: [item("Old web PRs: #7 and #8 superseded (suggest closing), #9 (push) held for Sam", { state: "blocked", blockedOn: "external:sam" })] }, prs: [7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) }).issues.filter((c) => c.waits.length).map((c) => c.key).sort();
+  assert.deepEqual(keys, ["my-web#7", "my-web#8", "my-web#9"]);
+});
+
+test("a ready card shows its report's own caveats, however the other pull request is written", () => {
+  const then = (body, o = {}) => prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234)", { body, ...o })] }, prs: [webPr(), webPr({ number: 6, url: "w6", branch: "b6" }), apiPr()] }).issues.find((c) => c.key === "my-web#7").then;
+  for (const s of ["web#7 ships with #6, which has open points.", "It ships with #6, which has open points.", "| my-web#7 | abc1234 | the wording still needs Sam |", "web#7: its last commit is optional, Sam's keep or drop.", "Stacked on #6, no CI until it moves to main."]) assert.equal(then("All green.\n" + s), s);
+  for (const s of ["web#7 is at abc1234, CI green.", "my-web#6 needs a rebase.", "web#7 needs no change."]) assert.equal(then("All green.\n" + s), null, s);
+  // Its heading says no more than the summary; what it goes out with comes first.
+  assert.equal(then("# web#7 READY; api#3 is not\n\nweb#7 is optional this week. Both ship with my-api#3, which is Fix first. web#7 needs Sam. Hold #3."), "Both ship with my-api#3, which is Fix first. … web#7 needs Sam.");
+  assert.match(then("Both of these, " + "with a long remark, ".repeat(20) + "wait: web#7 needs Sam."), /^Both of these/);
+  const gone = prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234)", { tsCreated: hoursAgo(3) }), item("api#3: x", { body: "web#7 merges after api#3", state: "canceled" })] }, prs: [webPr(), apiPr()] });
+  assert.equal(gone.issues.find((c) => c.key === "my-web#7").then, null);
+});
+
+test("lists of pull requests in a team with one repo", () => {
+  const t = parseConfig({ teams: { red: { repos: ["acme/my-web"] } } });
+  const waits = (s) => board({ teams: t, queue: { red: [item(s, { state: "blocked", blockedOn: "external:sam" })] }, prs: [7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) })[0].issues.filter((c) => c.waits.length).map((c) => c.key).sort();
+  for (const s of ["Old web PRs: #7 and #8 superseded (suggest closing), #9 (push) held for Sam", "Old PRs: 7, 8, 9 held for Sam", "PRs 7, 8, 9 are for Sam"]) assert.deepEqual(waits(s), ["my-web#7", "my-web#8", "my-web#9"], s);
+});
+
+test("which of the lead's sentences a ready card shows", () => {
+  const at = (n, s, body = "") => item(s, { body, tsCreated: hoursAgo(n), tsUpdated: hoursAgo(n) });
+  const card = (...items) => prBoard({ queue: { red: items }, prs: [webPr(), webPr({ number: 6, url: "w6", branch: "b6" }), apiPr()] }).issues.find((c) => c.key === "my-web#7");
+  const READY = "web#7 BOTH READY (abc1234)";
+  // a bare number is the repo's the message is about
+  assert.equal(card(at(4, READY, "CI green.\n#7 still needs Sam's wording.")).then, "#7 still needs Sam's wording.");
+  assert.equal(card(at(4, READY), at(2, "web#7 accepted, thanks", "#7 doesn't ship until Sam has checked it.")).then, "#7 doesn't ship until Sam has checked it.");
+  // what waits for the boss outlives the report, other conditions don't
+  assert.equal(card(at(5, "Merged api#3", "web#7 doesn't ship until Sam has checked it."), at(4, READY)).then, "web#7 doesn't ship until Sam has checked it.");
+  assert.equal(card(at(5, "Merged api#3", "web#7 needs a rebase."), at(4, READY)).then, null);
+  // the report's title, once something newer is the last word
+  assert.deepEqual([card(at(4, READY + ", stacked on #6"), at(2, "web#7: verdict posted")).said, card(at(4, READY + ", stacked on #6"), at(2, "web#7: verdict posted")).then], ["verdict posted", READY + ", stacked on #6"]);
+  // headings but the first
+  assert.equal(card(at(4, READY), at(2, "Merged api#3; the rest", "# State\n\n## web#7: READY, merge after api#3\n\nLabels only.")).then, "## web#7: READY, merge after api#3");
+  // a passing remark doesn't push out the condition
+  assert.equal(card(at(4, READY), at(3, "Merged api#3", "web#7 merges after Sam publishes that."), at(2, "Merged more", "Not touched today: web#7.")).then, "web#7 merges after Sam publishes that. … Not touched today: web#7.");
+  const waits = prBoard({ queue: { red: [item("web PRs #7, #8 rebased on #6, need Sam; #9 is merged", { state: "blocked", blockedOn: "external:sam" })] }, prs: [6, 7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) }).issues.filter((c) => c.waits.length).map((c) => c.key).sort();
+  assert.deepEqual(waits, ["my-web#7", "my-web#8"]);
+});
+
+test("a message without a title or a text doesn't break the board", () => {
+  const items = [item("web#7 BOTH READY (abc1234)", { body: null, tsCreated: hoursAgo(4) }), item(null, { body: "web#7 needs Sam.", tsCreated: hoursAgo(2) }), item(undefined, { body: undefined }), item("", { body: "" })];
+  assert.equal(prBoard({ queue: { red: items }, prs: [webPr()] }).issues[0].stage, "ready");
+  const own = { ...item(null, { body: "web#7 needs Sam." }) };
+  assert.doesNotThrow(() => prBoard({ queue: { red: [own, item("web#7 BOTH READY (abc1234)")] }, prs: [webPr()], branches: { red: [{ seat: "dev-web", repo: "acme/my-web", branch: "b7", committedAt: hoursAgo(1) }] } }));
+});
+
+test("the lead's last message is quoted beside a caveat from the same message", () => {
+  const c = prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234), stacked on #6", { tsCreated: hoursAgo(5) }),
+    item("api#3 merged: update web#7 with main, reviews again, back to me", { body: "web#6 keeps its base; I move it after Sam merges web#7.", tsCreated: hoursAgo(2) })] }, prs: [webPr(), apiPr()] }).issues.find((c) => c.key === "my-web#7");
+  assert.match(c.then, /update web#7 with main/);
+  assert.match(c.then, /after Sam merges web#7/);
+});
+
+test("a list of pull requests with only spaces between them, and a long run of spaces", () => {
+  const waits = (s) => prBoard({ queue: { red: [item(s, { state: "blocked", blockedOn: "external:sam" })] }, prs: [7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) }).issues.filter((c) => c.waits.length).length;
+  assert.equal(waits("web PRs: #7 #8 #9 held for Sam"), 3);
+  const began = Date.now();
+  waits("web PRs: #7" + " ".repeat(16000) + "x");
+  assert.ok(Date.now() - began < 400, `${Date.now() - began} ms`);
 });

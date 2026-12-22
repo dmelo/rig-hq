@@ -127,3 +127,14 @@ test("the config's spelling is put right", () => {
   const [a, b] = parseConfig({ teams: { red: { issues: "^AB-\\d+$", lead: "pm-lead@red", repos: ["acme/web"] }, blue: { issues: "AB-\\d+", repos: ["Acme/Web"] } } });
   assert.deepEqual([a.issues, a.lead, b.repos], ["AB-\\d+", "pm-lead", ["acme/web"]]);
 });
+
+test("a branch of a team without issue keys is matched to its PR, however old", async () => {
+  const [t] = parseConfig({ teams: { red: { repos: ["acme/web"] } } }), old = pr({ headRefName: "feat/x", state: "MERGED", mergedAt: ago(1), baseRefName: "main" });
+  const git = `(a) => a[2] === "branch" ? [0, "feat/x\\n"] : a[2] === "remote" ? [0, "git@github.com:acme/web.git\\n"] : a[2] === "log" ? [0, "${ago(5)}\\n"] : [0, "1\\n"]`;
+  fake(`(a) => a[0] === "api" ? [1, "asked"] : [0, a.includes("--head") ? ${JSON.stringify(JSON.stringify([old]))} : "[]"]`, git);
+  const b = await reader({ items: [] }, [{ seat: "dev-web", cwd: dir }])([t]);
+  assert.deepEqual([b.teams[0].issues.map((x) => [x.key, x.stage]), b.stale], [[["web#7", "done"]], []]);
+  fake(`(a) => a[0] === "api" ? [1, "asked"] : [0, "[]"]`, git);
+  const c = await reader({ items: [] }, [{ seat: "dev-web", cwd: dir }])([t]);
+  assert.deepEqual([c.teams[0].issues.map((x) => [x.key, x.stage]), c.stale], [[["feat/x", "building"]], []]);
+});
