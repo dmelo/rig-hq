@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checksOf, declared, deriveBoard, leadingKeys } from "../board.mjs";
+import { checksOf, declared, deriveBoard, missingItems, leadingKeys } from "../board.mjs";
 import { parseConfig } from "../board-source.mjs";
 
 // Shaped like OpenRig 0.7.32 queue items and `gh pr list`; all text made up.
@@ -9,7 +9,7 @@ const hoursAgo = (h) => new Date(NOW - h * 3600e3).toISOString();
 const HEAD = "abc1234def5678900000000000000000000000aa";
 const team = (rig = "red") => ({ rig, issues: "AB-\\d+", url: "https://issues.example/{key}", lead: "pm-lead", repos: ["acme/web", "acme/api"] });
 let n = 0;
-const item = (summary, o = {}) => ({ qitemId: `q${++n}`, summary, body: "", state: "done", sourceSession: "orch-lead@red", destinationSession: "pm-lead@red", blockedOn: null, tsCreated: hoursAgo(1), tsUpdated: hoursAgo(1), ...o });
+const item = (summary, o = {}) => ({ qitemId: `qitem-${++n}`, summary, body: "", state: "done", sourceSession: "orch-lead@red", destinationSession: "pm-lead@red", blockedOn: null, tsCreated: hoursAgo(1), tsUpdated: hoursAgo(1), ...o });
 const pr = (o = {}) => ({ repo: "acme/web", number: 7, url: "https://github.com/acme/web/pull/7", title: "AB-1: Add export", branch: "AB-1", head: HEAD, state: "open", draft: false, checks: "passing", conflict: false, updatedAt: hoursAgo(1), mergedAt: null, ...o });
 const board = (o) => deriveBoard({ teams: [team()], queue: {}, branches: {}, prs: [], boss: "Sam", now: NOW, ...o });
 const only = (o) => { const [t] = board(o); assert.equal(t.issues.length, 1); return t.issues[0]; };
@@ -87,7 +87,7 @@ test("blockers say what they wait on, and closed ones drop off", () => {
 
 test("what waits on the boss is kept apart, and outlives the merge", () => {
   const queue = { red: [item("AB-1: web 7", { state: "blocked", blockedOn: "Sam: merged. Left: rotate the key" }),
-    item("AB-1: child", { state: "blocked", blockedOn: "external:ci-run-1", tsCreated: hoursAgo(9) })] };
+    item("AB-1: child", { state: "blocked", blockedOn: "external:ci-run-1", tsCreated: hoursAgo(9), tsUpdated: hoursAgo(9) })] };
   const c = only({ queue, prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })] });
   assert.equal(c.waits[0].text, "rotate the key");
   assert.deepEqual(c.blockers, []);
@@ -187,7 +187,7 @@ test("work left in another branch keeps an issue building after one PR merges", 
 
 test("a blocker raised after the merge still shows", () => {
   const queue = { red: [item("AB-1: release", { state: "blocked", blockedOn: "external:store-review", tsCreated: hoursAgo(2) }),
-    item("AB-1: old", { state: "blocked", blockedOn: "external:ci", tsCreated: hoursAgo(9) })] };
+    item("AB-1: old", { state: "blocked", blockedOn: "external:ci", tsCreated: hoursAgo(9), tsUpdated: hoursAgo(9) })] };
   const c = only({ queue, prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })] });
   assert.deepEqual([c.stage, c.blockers.map((b) => b.text)], ["done", ["store-review"]]);
 });
@@ -251,7 +251,7 @@ test("other ways to take a READY back", () => {
 
 test("a blocker raised after the READY report holds the card back", () => {
   const ready = item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) });
-  const hold = (h) => item("AB-1: hold", { state: "blocked", blockedOn: "dev-api: fix the migration", tsCreated: hoursAgo(h), sourceSession: "dev-web@red", destinationSession: "dev-web@red" });
+  const hold = (h) => item("AB-1: hold", { state: "blocked", blockedOn: "dev-api: fix the migration", tsCreated: hoursAgo(h), tsUpdated: hoursAgo(h), sourceSession: "dev-web@red", destinationSession: "dev-web@red" });
   const late = only({ prs: [pr()], queue: { red: [ready, hold(1)] } });
   assert.deepEqual([late.stage, late.blockers.length], ["review", 1]);
   assert.equal(only({ prs: [pr()], queue: { red: [ready, hold(9)] } }).stage, "ready");
@@ -309,4 +309,84 @@ test("keys next to a symbol or an underscore are found", () => {
 test("a PR on a team's card isn't also listed as having no team", () => {
   const b = board({ queue: { red: [item("AB-1: go")] }, prs: [pr({ title: "AB-1, AB-2: Add export" })] });
   assert.deepEqual([b.length, b[0].issues.map((c) => [c.key, c.also])], [1, [["AB-1", ["AB-2"]]]]);
+});
+
+// ---- READY is a report, not a word: where it stands and what it names
+
+const API = "fff0001" + "b".repeat(33);
+const api = pr({ repo: "acme/api", number: 3, url: "u3", branch: "AB-1", head: API });
+const says = (summary, body = "", p = pr(), older = []) => declared(p, [item(summary, { body }), ...older], "pm-lead", [pr(), api]);
+const before = item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(9) });
+
+test("the forms a READY report takes", () => {
+  for (const s of ["AB-1 READY: web 7 at abc1234, review-rev ready; one small decision", "AB-1: web 7 READY @abc1234 (Product JSON-LD). 3 checks answered",
+    "READY, URGENT, due today: AB-1 web 7 @abc1234, both reviewers", "READY: AB-1 (security) web 7 @abc1234, both reviewers", "AB-1 p1: web 7 READY to merge @abc1234",
+    "AB-1 READY again: web#7 at abc1234", "AB-1 READY at abc1234", "AB-1 no longer blocked, READY: web#7 at abc1234", "AB-1: web#7 doesn't conflict, READY at abc1234",
+    "AB-1: web#7 at abc1234 is READY", "AB-1 follow-up READY: web 7 @abc1234", "AB-1: web#5 and #7 READY @abc1234", "AB-1: web#7 and #5 READY @abc1234", "READY: AB-1 api 3 @fff0001 first, then web 7 @abc1234; stays off until the setting changes"])
+    assert.equal(says(s), "ready", s);
+  assert.equal(says("AB-1: api 3 + web 7 READY. Deploy api first", "web at abc1234, api at fff0001"), "ready");
+  assert.equal(says("AB-1 READY TO TEST: api 3 + web 5/7/9; merge order inside", "web#7 abc1234"), "ready");
+});
+
+test("READY in passing isn't a report", () => {
+  for (const s of ["AB-1: withdrawing READY for web#7 at abc1234, it loses data", "AB-1: web#7 at abc1234 is almost READY, one test missing", "AB-1 READY for review: web#7 at abc1234",
+    "AB-1: codex READY on web 7 @abc1234; rev still reviewing", "AB-1: retract READY, web#7 at abc1234", "AB-1: can be READY when web#7 at abc1234 passes"])
+    assert.equal(says(s), null, s);
+});
+
+test("READY covers the PRs it names, not every commit in the text", () => {
+  assert.equal(says("AB-1: api#3 READY at fff0001", "web#7 at abc1234 is not ready, tests are missing"), null);
+  assert.equal(says("AB-1: api#3 READY at fff0001, web#7 at abc1234 needs a second review"), null);
+  assert.equal(says("AB-1 READY: api#3 at fff0001; web#7 at abc1234 needs a second review"), null);
+  assert.equal(says("AB-1: web#7 READY at abc1234; api#3 not ready"), "ready");
+  assert.equal(says("AB-1: web#7 READY at abc1234; api#3 not ready", "", api, [item("AB-1 READY: api#3 at fff0001", { tsCreated: hoursAgo(9) })]), null);
+});
+
+test("taking a READY back", () => {
+  for (const [s, body] of [["AB-1 not READY: loses data", "Finding #1: the header row is dropped"], ["AB-1: withdrawing READY for web#7"], ["AB-1: READY withdrawn", "see api#3"], ["AB-1: web#7 is almost ready"], ["AB-1: api#3 at fff0001 READY", "web#7 is not ready"]])
+    assert.equal(says(s, body, pr(), [before]), null, s);
+  assert.equal(says("AB-1: api#3 not ready", "", pr(), [before]), "ready");
+  assert.equal(says("AB-1: merged the ready docs", "", pr(), [before]), "ready");
+});
+
+test("another team's setting doesn't make this team's seats leads", () => {
+  const queue = { red: [item("AB-1 READY: web#7 at abc1234", { sourceSession: "orch-lead@red", destinationSession: "review-rev@red" })] };
+  const b = deriveBoard({ teams: [team("red"), { ...team("blue"), lead: "orch-lead" }], boss: "Sam", now: NOW, prs: [pr()], branches: {}, queue });
+  assert.equal(b[0].issues[0].stage, "review");
+});
+
+test("what counts is when an item became blocked, not when it was made", () => {
+  const ready = item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) });
+  const late = (blockedOn) => only({ prs: [pr()], queue: { red: [ready, item("AB-1: web", { state: "blocked", blockedOn, tsCreated: hoursAgo(9), tsUpdated: hoursAgo(0.5) })] } });
+  assert.deepEqual([late("dev-api: migration is broken").stage, late("dev-api: migration is broken").blockers.length], ["review", 1]);
+  assert.equal(late("Sam: which header?").waits[0].sinceReady, true);
+});
+
+test("with several PRs, a blocker counts from the oldest READY report", () => {
+  const queue = { red: [item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) }), item("AB-1: hold web", { state: "blocked", blockedOn: "dev-api: migration", tsCreated: hoursAgo(3), tsUpdated: hoursAgo(3) }), item("AB-1 READY: api#3 at fff0001", { tsCreated: hoursAgo(1) })] };
+  assert.deepEqual([only({ prs: [pr(), api], queue }).stage, only({ prs: [pr(), api], queue }).blockers.length], ["review", 1]);
+});
+
+test("a blocker stays while the item it waits for goes on out of sight", () => {
+  const web = item("AB-1: web", { state: "blocked", blockedOn: "qitem-x" });
+  const c = (...others) => only({ prs: [pr()], queue: { red: [web] }, others }).blockers.length;
+  const x = item("x", { qitemId: "qitem-x", state: "handed-off", successors: [{ qitemId: "qitem-y" }] });
+  assert.equal(c(x), 1);
+  assert.equal(c(x, item("y", { qitemId: "qitem-y", state: "in-progress" })), 1);
+  assert.equal(c(x, item("y", { qitemId: "qitem-y", state: "done" })), 0);
+  assert.equal(c(item("x", { qitemId: "qitem-x", closureReason: "superseded", closureTarget: "qitem-z" }), item("z", { qitemId: "qitem-z", state: "pending" })), 1);
+  assert.deepEqual(missingItems({ red: [web] }, [x]), ["qitem-y"]);
+});
+
+test("an item sent to the boss is theirs to answer", () => {
+  const ask = item("AB-1: which column order?", { state: "pending", destinationSession: "human-sam@kernel" });
+  const c = only({ prs: [pr()], queue: { red: [ask, item("AB-1: web", { state: "blocked", blockedOn: ask.qitemId })] } });
+  assert.deepEqual([c.waits.map((w) => w.text), c.blockers.length], [["which column order?"], 0]);
+});
+
+test("a fresh commit is activity", () => {
+  const on = (committedAt) => only({ branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1", committedAt }] } });
+  assert.deepEqual([on(hoursAgo(0.1)).quiet, on(hoursAgo(0.1)).lastAt], [false, hoursAgo(0.1)]);
+  assert.equal(on(hoursAgo(99)).quiet, true);
+  assert.equal(on(undefined).quiet, false);
 });

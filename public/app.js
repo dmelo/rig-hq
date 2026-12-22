@@ -434,7 +434,7 @@ function drawRig(r, now, here) {
   const extra = `${unverified ? ` · ${unverified} unverified` : ""}${r.rig.staleSince ? ` · as of ${new Date(r.rig.staleSince).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}`;
   // The fullest line that fits the room, clear of its door.
   const fits = (text) => { ctx.font = "3px ui-monospace, monospace"; return ctx.measureText(text).width + 6 <= r.w - 20; };
-  const sub = [count + issues + detail + extra, count + issues + detail, count + issues, count].find(fits) ?? count;
+  const sub = [count + issues + detail + extra, count + issues + extra, count + extra, count].find(fits) ?? count; // how old it is matters more than the counts
   drawRoomShell(r, `hsl(${h} 16% 42%)`, `hsl(${h} 16% 38%)`, `hsl(${h} 18% 74%)`, r.rig.name, sub);
   plant(r.x + r.w - 8, r.iy + 12);
   r.rig.seats.forEach((s, i) => {

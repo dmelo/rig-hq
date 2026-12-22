@@ -51,30 +51,68 @@ export function leadingKeys(summary, pattern) {
 const keysIn = (text, pattern) => [...new Set(String(text ?? "").match(new RegExp(whole(pattern), "g")) ?? [])];
 
 const itemText = (i) => `${i.summary ?? ""}\n${i.body ?? ""}`;
-const involves = (i, leads) => leads.includes(seatOf(i.sourceSession)) || leads.includes(seatOf(i.destinationSession));
+const involves = (i, leads) => [i.sourceSession, i.destinationSession].some((s) => leads.includes(s) || leads.includes(seatOf(s)));
 
 // What the lead's reports say about a PR, the newest first:
 //   "ready"    READY at the commit GitHub has now;
 //   "changed"  READY, but only at other commits: pushed to since;
-//   null       never reported with a commit, or taken back ("not READY",
-//              "READY withdrawn").
-export const declared = (pr, items, lead) => report(pr, items, [lead]).state;
+//   null       never reported with a commit, or taken back.
+// READY is free text, so it only counts in a report's form ("AB-1 READY: web 7 at
+// abc1234", "web 7 READY @abc1234") and for the PRs that report names. Anything
+// else leaves the PR in review: missing a READY costs a look, inventing one costs
+// a bad merge. `lead` is a seat, or a full session; `siblings` the issue's PRs.
+export const declared = (pr, items, lead, siblings = []) => report(pr, items, [lead], siblings).state;
 
-const TAKEN_BACK = /(?:\b(?:not|no longer|never)\b|n['’]t\b)[^.;:]{0,15}\bready\b|\bready\b[^.;:]{0,20}\b(?:withdrawn|revoked|retracted)\b/i;
-function report(pr, items, leads) {
-  const names = new RegExp(`\\b${escape(short(pr.repo))}\\s*#?\\s*${pr.number}\\b`);
+// "web 7", "web#7", and in a list of one repo's PRs ("web 5/7/9"). The last part
+// of the repo's name will do.
+const refTo = (pr) => {
+  const full = short(pr.repo);
+  return `(?<![\\w-])(?:${escape(full)}|${escape(full.split("-").at(-1))})\\s*#?\\s*(?:\\d+\\s*(?:[/+,&]|and\\b)\\s*#?)*${pr.number}(?!\\w)`;
+};
+const COMMIT = /\b[0-9a-f]{7,40}\b/g;
+const FOLLOWS = /^\s*(?:$|[:,.;@!–—-]|(?:at|again|to merge|to test|urgent)\b)/i; // what may come after a report's READY
+const LINKS = /(?:\s|@|\b(?:at|is|are|now)\b|\b[0-9a-f]{7,40}\b)+$/; // between a PR and its READY
+const DOUBT = /\b(?:not|needs?|missing|pending|wait\w*|until|once)\b|n['’]t\b/i;
+const NOT_READY = /\b(?:not|never|no longer|almost|nearly|withdr[ae]w\w*|retract\w*|revok\w*|hold)\b|n['’]t\b/i;
+const clauses = (text) => text.split(/[;\n]|\.(?=\s|$)/);
+
+function covers(summary, pr, siblings) {
+  const text = summary.replace(/\([^()]*\)/g, " ");
+  const me = new RegExp(refTo(pr)), any = new RegExp([pr, ...siblings].map(refTo).join("|"));
+  return [...text.matchAll(/\bREADY\b/g)].some((m) => {
+    const after = text.slice(m.index + 5), before = text.slice(0, m.index).replace(LINKS, "");
+    if (!FOLLOWS.test(after) && after.search(any) !== 1) return false;
+    // PRs first: "api 3 + web 7 READY" is about those only.
+    const list = new RegExp(`(?:(?:${any.source})|[\\s+,&>/@]|#\\d+|\\b(?:and|at|then)\\b|\\b[0-9a-f]{7,40}\\b)*$`).exec(before)[0];
+    if (any.test(list)) return me.test(list);
+    if (!/(?:^|[\d:,;.–—-]|\bfollow-ups?)\s*$/.test(before)) return false; // "withdrawing READY", "almost READY"
+    const first = after.match(COMMIT)?.[0];
+    if (first && !any.test(after.slice(0, after.indexOf(first))) && pr.head.startsWith(first)) return true; // "READY at abc1234"
+    const at = me.exec(after);
+    if (!at) return false;
+    const rest = clauses(after.slice(at.index + at[0].length))[0], other = rest.search(any);
+    return !DOUBT.test(other < 0 ? rest : rest.slice(0, other));
+  });
+}
+
+function takenBack(i, pr, siblings) {
+  const me = new RegExp(refTo(pr)), others = siblings.filter((p) => p !== pr).map((p) => new RegExp(refTo(p)));
+  const about = (c) => me.test(c) || (c.match(COMMIT) ?? []).some((h) => pr.head.startsWith(h));
+  const no = (c) => /\bready\b/i.test(c) && NOT_READY.test(c);
+  // In the summary, "not ready" with no PR named is about the whole issue.
+  return clauses(i.summary ?? "").some((c) => no(c) && (about(c) || !others.some((o) => o.test(c))))
+    || clauses(String(i.body ?? "")).some((c) => no(c) && about(c));
+}
+
+function report(pr, items, leads, siblings) {
   let changed = false;
   for (const i of items.filter((i) => involves(i, leads)).sort((a, b) => time(b.tsCreated) - time(a.tsCreated))) {
-    const summary = i.summary ?? "", text = itemText(i);
-    const hex = text.match(/\b[0-9a-f]{7,40}\b/g) ?? [];
-    const here = hex.some((s) => pr.head.startsWith(s));
-    if (TAKEN_BACK.test(summary)) {
-      if (here || names.test(text) || !/#\d/.test(text)) break; // about this PR, or about the whole issue
-    } else if (/\bREADY\b/.test(summary)) {
-      if (here) return { state: "ready", at: time(i.tsCreated) };
+    if (covers(i.summary ?? "", pr, siblings)) {
+      const hex = itemText(i).match(COMMIT) ?? [];
+      if (hex.some((h) => pr.head.startsWith(h))) return { state: "ready", at: time(i.tsCreated) };
       // A commit-like word needs a letter and a digit here, or any long number would do.
-      if (names.test(text) && hex.some((s) => /\d/.test(s) && /[a-f]/.test(s))) changed = true;
-    }
+      if (hex.some((h) => /\d/.test(h) && /[a-f]/.test(h))) changed = true;
+    } else if (takenBack(i, pr, siblings)) break;
   }
   return { state: changed ? "changed" : null, at: 0 };
 }
@@ -104,27 +142,47 @@ function forBoss(boss) {
 }
 
 const QITEM = /^qitem-[\w-]+$/;
-// The queue items that others are blocked on but the rigs' lists don't have.
-export function missingItems(queue) {
-  const all = Object.values(queue).flat(), have = new Set(all.map((i) => i.qitemId));
-  return [...new Set(all.filter((i) => i.state === "blocked" && QITEM.test(i.blockedOn ?? "") && !have.has(i.blockedOn)).map((i) => i.blockedOn))];
+// Where an item went on when it was handed to someone or replaced: the next
+// item's id, or null when it ended there.
+const nextId = (i) => i.successors?.[0]?.qitemId ?? (QITEM.test(i.closureTarget ?? "") ? i.closureTarget : null);
+const index = (items) => {
+  const byId = new Map(items.map((i) => [i.qitemId, i]));
+  const from = new Map(items.filter((i) => i.handedOffFrom).map((i) => [i.handedOffFrom, i.qitemId]));
+  // The item that now stands for `id`: { item }, or { missing: id } when it isn't here.
+  return (id) => {
+    for (let n = 0; n < 50; n++) {
+      const item = byId.get(id);
+      if (!item) return { missing: id };
+      const moved = item.state === "handed-off" || ["handed_off_to", "superseded"].includes(item.closureReason);
+      const next = moved ? from.get(id) ?? nextId(item) : null;
+      if (!next || next === id) return { item };
+      id = next;
+    }
+    return { missing: id };
+  };
+};
+// The queue items that others wait for but that aren't among those read so far.
+export function missingItems(queue, others = []) {
+  const all = Object.values(queue).flat(), find = index([...all, ...others]);
+  return [...new Set(all.filter((i) => i.state === "blocked" && QITEM.test(i.blockedOn ?? "")).map((i) => find(i.blockedOn).missing).filter(Boolean))];
 }
 
-function blockersOf(items, all, boss) {
+// `since` is when the item last really changed (a nudge isn't a change): for a
+// blocked one, when it became so.
+function blockersOf(items, all, boss, pattern) {
   const you = forBoss(boss);
-  const byId = new Map(all.map((i) => [i.qitemId, i]));
-  const next = new Map(all.filter((i) => i.handedOffFrom).map((i) => [i.handedOffFrom, i]));
-  // An item handed on isn't finished: whoever has it now is who we wait for.
-  const after = (i) => (i?.state === "handed-off" || i?.closureReason === "handed_off_to" ? next.get(i.qitemId) ?? byId.get(i.closureTarget) : null);
-  const follow = (i) => { for (let n = 0; after(i) && n < 50; n++) i = after(i); return i; };
+  const find = index(all);
+  const isBoss = (session) => /^human(?:$|-)/i.test(seatOf(session)) || you.test(seatOf(session));
   return items.filter((i) => i.state === "blocked").map((i) => {
     const on = String(i.blockedOn ?? "").trim();
-    const target = follow(byId.get(on));
-    if (target && !OPEN_STATES.has(target.state)) return null; // what it waited for has closed
-    const text = target ? `waiting on ${seatOf(target.destinationSession)}: ${target.summary ?? ""}`
+    const target = find(on).item;
+    // Handed on to nobody we can see is still open; anything else that isn't open has ended.
+    if (target && !OPEN_STATES.has(target.state) && target.state !== "handed-off") return null; // what it waited for has closed
+    const asked = target && isBoss(target.destinationSession);
+    const text = asked ? stripKey(target.summary, pattern) || target.summary || "" : target ? `waiting on ${seatOf(target.destinationSession)}: ${target.summary ?? ""}`
       : QITEM.test(on) ? "waiting on another queue item" : on.replace(/^external:/, "") || i.summary || "no reason given";
-    const forYou = !target && you.test(on);
-    return { you: forYou, text: (forYou ? whatIsLeft(text, boss) : text).trim().slice(0, 300), from: seatOf(i.destinationSession), since: i.tsUpdated ?? i.tsCreated ?? null, asked: i.tsCreated ?? null };
+    const forYou = asked || (!target && you.test(on));
+    return { you: forYou, text: (forYou ? whatIsLeft(text, boss) : text).trim().slice(0, 300), from: seatOf(i.destinationSession), since: i.waiting?.lastMeaningfulChange?.at ?? i.tsUpdated ?? i.tsCreated ?? null };
   }).filter(Boolean).sort((a, b) => time(b.since) - time(a.since));
 }
 
@@ -191,7 +249,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     });
   };
 
-  const everything = [...Object.values(queue).flat(), ...others], leads = [...new Set(teams.map((x) => x.lead))];
+  const everything = [...Object.values(queue).flat(), ...others], leads = teams.map((x) => `${x.lead}@${x.rig}`);
   const card = (t, keys) => {
     const [key, ...also] = keys;
     // Whoever has the issue now, what other teams said and left checked out counts.
@@ -209,7 +267,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     const statuses = keys.map((k) => tracker[k]).filter(Boolean);
     const jira = statuses.length ? { status: (statuses.find((s) => !s.done) ?? statuses[0]).status, done: statuses.length === keys.length && statuses.every((s) => s.done) } : null;
 
-    const queueBlocks = blockersOf(items, everything, boss);
+    const queueBlocks = blockersOf(items, everything, boss, t.issues);
     // A wait written before the merge was usually for the merge itself.
     const waits = queueBlocks.filter((b) => b.you && (open.length || time(b.since) > lastMerge));
 
@@ -233,8 +291,8 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     } else if (recent) stage = "building";
     else return null;
 
-    const reports = new Map(open.map((p) => [p, report(p, e.items, leads)]));
-    const readyAt = Math.max(0, ...[...reports.values()].map((r) => r.at));
+    const reports = new Map(open.map((p) => [p, report(p, e.items, leads, all)]));
+    const readyAt = open.length ? Math.min(...[...reports.values()].map((r) => r.at)) : 0;
     const shown = [...open, ...merged, ...(open.length || merged.length ? [] : closed)].map((p) => ({
       repo: short(p.repo), number: p.number, url: p.url, title: p.title, state: p.state, draft: p.draft,
       checks: p.checks, conflict: p.conflict, mergedAt: p.mergedAt,
@@ -243,22 +301,22 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     const problems = open.flatMap(prProblems);
     const readyCount = shown.filter((p) => p.declared === "ready").length;
     if (stage === "review" && readyCount === open.length && !problems.length && !open.some((p) => p.draft || p.conflict == null || p.checks === "pending")
-      && !queueBlocks.some((b) => !b.you && time(b.asked) > readyAt)) stage = "ready"; // a blocker raised since holds it back
+      && !queueBlocks.some((b) => !b.you && time(b.since) > readyAt)) stage = "ready"; // a blocker raised since holds it back
 
     // Once an issue is ready, a seat's own "waiting" row is history; once it
     // merged, only one written after that counts.
     const settled = stage === "ready" || stage === "done";
-    const theirs = stage === "ready" ? [] : queueBlocks.filter((b) => !b.you && (stage !== "done" || time(b.asked) > lastMerge));
+    const theirs = stage === "ready" ? [] : queueBlocks.filter((b) => !b.you && (stage !== "done" || time(b.since) > lastMerge));
     const blockers = [...problems.map((text) => ({ text, from: "GitHub", since: null })), ...theirs];
 
-    const lastAt = Math.max(lastItem, lastMerge, ...open.map((p) => time(p.updatedAt)));
+    const lastAt = Math.max(lastItem, lastMerge, ...e.branches.map((b) => time(b.committedAt)), ...open.map((p) => time(p.updatedAt)));
     const latest = items[0];
     return {
       key, also, stage, url: t.url ? t.url.replace("{key}", key) : null, jira,
       title: tracker[key]?.title || stripKey(shown[0]?.title, t.issues) || stripKey(latest?.summary, t.issues) || null,
       prs: shown, ready: { of: open.length, count: readyCount },
-      blockers, waits: waits.map((b) => ({ ...b, sinceReady: stage === "ready" && time(b.asked) > readyAt })),
-      quiet: !settled && now - lastAt > QUIET_MS,
+      blockers, waits: waits.map((b) => ({ ...b, sinceReady: stage === "ready" && time(b.since) > readyAt })),
+      quiet: !settled && lastAt > 0 && now - lastAt > QUIET_MS,
       lastAt: lastAt ? new Date(lastAt).toISOString() : null,
       seats: [...new Set(e.branches.map((b) => b.seat))],
       branches: e.branches.map((b) => ({ seat: b.seat, repo: short(b.repo), branch: b.branch })),
