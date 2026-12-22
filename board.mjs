@@ -92,7 +92,7 @@ function leadingPrs(summary, repos) {
       keys.push(key(n.groups.num ?? n.groups.also ?? n.groups.bare));
     }
     // "web PRs: #7 stays, #8 can close": the rest of the list, up to another repo's.
-    if (plural) for (const o of text.slice(at).split(new RegExp(nameIn(names) + NUMBERED + "\\d", "i"))[0].matchAll(/#(\d+)(?!\w)/g)) if (!WAITS_FOR.test(text.slice(0, at + o.index))) keys.push(key(o[1]));
+    if (plural) for (const o of text.slice(at).split(new RegExp(nameIn(names) + NUMBERED + "\\d", "i"))[0].matchAll(/(?<=(?:,|\band|&|\+)\s*)#(\d+)(?!\w)/g)) if (!WAITS_FOR.test(text.slice(0, at + o.index))) keys.push(key(o[1]));
     if (!WAITS_FOR.test(text.slice(0, m.index))) return [...new Set(keys)];
     first.lastIndex = at;
   }
@@ -374,28 +374,26 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
   const ownCard = new Map(teams.filter((t) => t.prs).flatMap((t) => prs.filter((p) => t.repos.includes(p.repo)).map((p) => [prKey(p), p])));
   const naming = new Map(); // key -> every item whose summary names the PR
   for (const t of teams.filter((t) => t.prs)) for (const i of queue[t.rig] ?? []) for (const k of namedPrs(i.summary, t.repos)) if (ownCard.has(k)) naming.set(k, [...(naming.get(k) ?? []), i]);
-  // What the lead said of a PR in a message about others, or in a report's text of
-  // what it goes out with: the sentences. key -> [{ at, texts, wait }]
-  const passing = new Map();
+  // What the lead's messages say of a PR, a sentence at a time, for the ready
+  // cards: key -> [{ at, item, text, weight }]. Weight: 3 what a report goes out
+  // with, 2 a caveat with the boss in it, 1 any other caveat or word of the boss, 0 the rest.
+  const spokenOf = new Map(), bossName = boss ? new RegExp(`(?<!\\w)${escape(boss)}(?!\\w)`, "i") : /(?!)/;
   for (const t of teams.filter((t) => t.prs)) for (const i of queue[t.rig] ?? []) {
     if (!involves(i, [`${t.lead}@${t.rig}`]) || i.state === "canceled" || i.state === "failed" || i.closureReason === "canceled") continue;
-    const about = new Set(leadingPrs(i.summary, t.repos)), at = time(i.tsCreated);
-    const said = new Map(); // key -> [{ text, wait }], wait: 0 none, 1 a caveat, 2 what it goes out with
-    const say = (k, text, wait) => { if (ownCard.has(k)) said.set(k, [...(said.get(k) ?? []).filter((x) => x.text !== text), { text, wait }]); };
-    const title = String(i.summary ?? "").trim().replace(/\s+/g, " ");
-    for (const s of [title, ...String(i.body ?? "").replace(/\*\*/g, "").split(/\n+|(?<=[.!?])\s+/).filter((s) => !/^\s*#+\s/.test(s))].map((s) => s.trim().replace(/\s+/g, " "))) {
-      // Of a PR it reports, only a caveat in the text; the card shows the summary.
-      for (const k of namedPrs(s, t.repos)) if (!about.has(k) || (s !== title && CAUTION.test(s))) say(k, s, CAUTION.test(s) ? 1 : 0);
-      const tied = s === title ? -1 : s.search(TIED);
+    const about = new Set(leadingPrs(i.summary, t.repos)), at = time(i.tsCreated), said = new Map();
+    const homes = new Set([...about].map((k) => k.split("#")[0])), home = homes.size === 1 ? [...homes][0] : null; // whose a bare "#8" is
+    const say = (k, text, weight) => { if (ownCard.has(k) && !(said.get(k)?.get(text) >= weight)) said.set(k, (said.get(k) ?? new Map()).set(text, weight)); };
+    // The text's first heading says no more than the summary.
+    const text = String(i.body ?? "").replace(/^\s*#+\s.*/, "").replace(/\*\*/g, "").split(/\n+|(?<=[.!?])\s+/);
+    for (const s of [String(i.summary ?? ""), ...text].map((s) => s.trim().replace(/\s+/g, " "))) {
+      const forThem = bossName.test(s), weight = CAUTION.test(s) ? (forThem ? 2 : 1) : forThem ? 1 : 0;
+      for (const k of namedPrs(s, t.repos, home)) say(k, s, weight);
+      const tied = s.search(TIED);
       if (tied < 0) continue;
-      const which = namedPrs(s.slice(0, tied), t.repos); // none: "both", "it"
-      for (const k of about) if ((!which.length || which.includes(k)) && namedPrs(s.slice(tied), t.repos, (which.at(-1) ?? k).split("#")[0]).some((o) => o !== k)) say(k, s, 2);
+      const which = namedPrs(s.slice(0, tied), t.repos, home); // none: "both", "it"
+      for (const k of about) if ((!which.length || which.includes(k)) && namedPrs(s.slice(tied), t.repos, (which.at(-1) ?? k).split("#")[0]).some((o) => o !== k)) say(k, s, 3);
     }
-    // Two caveats at most, or else its first sentence.
-    for (const [k, all] of said) {
-      const waits = all.filter((x) => x.wait).toSorted((a, b) => b.wait - a.wait).slice(0, 2);
-      passing.set(k, [...(passing.get(k) ?? []), { at, wait: waits.length > 0, texts: (waits.length ? waits : all.slice(0, 1)).map((x) => x.text.slice(0, 300)) }]);
-    }
+    for (const [k, all] of said) spokenOf.set(k, [...(spokenOf.get(k) ?? []), ...[...all].map(([text, weight]) => ({ at, item: i, text, weight }))]);
   }
   // A branch with no PR: two teams' "fix/login" are two cards.
   const branchKey = (t, b) => `${t.rig} ${b.branch}`, branchCards = new Map(); // key -> branch
@@ -538,9 +536,13 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
 
     const lastAt = Math.max(lastItem, lastMerge, ...e.branches.map((b) => time(b.committedAt)), ...open.map((p) => time(p.updatedAt)));
     const latest = items[0], word = items.filter((i) => involves(i, leads)).sort((a, b) => time(b.tsCreated) - time(a.tsCreated))[0];
-    // Its last condition since the report stays, whatever was said of it later.
-    const spoken = (passing.get(key) ?? []).toSorted((a, b) => b.at - a.at);
-    const then = stage !== "ready" ? [] : [spoken.find((x) => x.wait && x.at >= readyAt), spoken.find((x) => x.at > time(word?.tsCreated))].filter(Boolean);
+    // Beside its last word: the weightiest caveat since the report and the newest one,
+    // or what was said last. A report doesn't settle what waits for the boss, so one
+    // of those from the week before it counts too.
+    const spoken = stage !== "ready" ? [] : (spokenOf.get(key) ?? []).filter((x) => x.item !== word || x.text !== String(word.summary ?? "").trim().replace(/\s+/g, " ")).toSorted((a, b) => b.at - a.at || b.weight - a.weight);
+    const since = spoken.filter((x) => x.weight && x.at >= readyAt);
+    const then = [since.toSorted((a, b) => b.weight - a.weight)[0], since.find((x) => x.weight < 3), spoken.find((x) => x.at > time(word?.tsCreated)),
+      spoken.find((x) => x.weight === 2 && x.at < readyAt && x.at > readyAt - 7 * DAY)].filter(Boolean);
     return {
       id: key, key: branchCards.get(key) ?? key, also, stage, url: t.prs ? all[0]?.url ?? null : t.url ? t.url.replace("{key}", () => encodeURIComponent(key.replace(/^#/, ""))) : null, jira,
       title: tracker[key]?.title || stripKey(shown[0]?.title, t.issues) || stripKey(latest?.summary, t.issues) || null,
@@ -548,7 +550,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
       blockers, waits: waits.map((b) => ({ ...b, sinceReady: stage === "ready" && time(b.since) > readyAt })),
       // The rules can't know every way to say "wait": a ready card shows the lead's last words.
       said: stage === "ready" ? stripKey(word?.summary, t.issues) || null : null,
-      then: [...new Set(then.flatMap((x) => x.texts))].join(" … ") || null,
+      then: [...new Set(then.map((x) => x.text.slice(0, 300)))].join(" … ") || null,
       quiet: !settled && lastAt > 0 && now - lastAt > QUIET_MS,
       lastAt: lastAt ? new Date(lastAt).toISOString() : null,
       seats: [...new Set(e.branches.map((b) => b.seat))],

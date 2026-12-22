@@ -776,7 +776,7 @@ test("a ready card shows its report's own caveats, however the other pull reques
   for (const s of ["web#7 ships with #6, which has open points.", "It ships with #6, which has open points.", "| my-web#7 | abc1234 | the wording still needs Sam |", "web#7: its last commit is optional, Sam's keep or drop.", "Stacked on #6, no CI until it moves to main."]) assert.equal(then("All green.\n" + s), s);
   for (const s of ["web#7 is at abc1234, CI green.", "my-web#6 needs a rebase.", "web#7 needs no change."]) assert.equal(then("All green.\n" + s), null, s);
   // Its heading says no more than the summary; what it goes out with comes first.
-  assert.equal(then("# web#7 READY; api#3 is not\n\nweb#7 is optional this week. Both ship with my-api#3, which is Fix first. web#7 needs Sam. Hold #3."), "Both ship with my-api#3, which is Fix first. … web#7 is optional this week.");
+  assert.equal(then("# web#7 READY; api#3 is not\n\nweb#7 is optional this week. Both ship with my-api#3, which is Fix first. web#7 needs Sam. Hold #3."), "Both ship with my-api#3, which is Fix first. … web#7 needs Sam.");
   assert.match(then("Both of these, " + "with a long remark, ".repeat(20) + "wait: web#7 needs Sam."), /^Both of these/);
   const gone = prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234)", { tsCreated: hoursAgo(3) }), item("api#3: x", { body: "web#7 merges after api#3", state: "canceled" })] }, prs: [webPr(), apiPr()] });
   assert.equal(gone.issues.find((c) => c.key === "my-web#7").then, null);
@@ -786,4 +786,31 @@ test("lists of pull requests in a team with one repo", () => {
   const t = parseConfig({ teams: { red: { repos: ["acme/my-web"] } } });
   const waits = (s) => board({ teams: t, queue: { red: [item(s, { state: "blocked", blockedOn: "external:sam" })] }, prs: [7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) })[0].issues.filter((c) => c.waits.length).map((c) => c.key).sort();
   for (const s of ["Old web PRs: #7 and #8 superseded (suggest closing), #9 (push) held for Sam", "Old PRs: 7, 8, 9 held for Sam", "PRs 7, 8, 9 are for Sam"]) assert.deepEqual(waits(s), ["my-web#7", "my-web#8", "my-web#9"], s);
+});
+
+test("which of the lead's sentences a ready card shows", () => {
+  const at = (n, s, body = "") => item(s, { body, tsCreated: hoursAgo(n), tsUpdated: hoursAgo(n) });
+  const card = (...items) => prBoard({ queue: { red: items }, prs: [webPr(), webPr({ number: 6, url: "w6", branch: "b6" }), apiPr()] }).issues.find((c) => c.key === "my-web#7");
+  const READY = "web#7 BOTH READY (abc1234)";
+  // a bare number is the repo's the message is about
+  assert.equal(card(at(4, READY, "CI green.\n#7 still needs Sam's wording.")).then, "#7 still needs Sam's wording.");
+  assert.equal(card(at(4, READY), at(2, "web#7 accepted, thanks", "#7 doesn't ship until Sam has checked it.")).then, "#7 doesn't ship until Sam has checked it.");
+  // what waits for the boss outlives the report, other conditions don't
+  assert.equal(card(at(5, "Merged api#3", "web#7 doesn't ship until Sam has checked it."), at(4, READY)).then, "web#7 doesn't ship until Sam has checked it.");
+  assert.equal(card(at(5, "Merged api#3", "web#7 needs a rebase."), at(4, READY)).then, null);
+  // the report's title, once something newer is the last word
+  assert.deepEqual([card(at(4, READY + ", stacked on #6"), at(2, "web#7: verdict posted")).said, card(at(4, READY + ", stacked on #6"), at(2, "web#7: verdict posted")).then], ["verdict posted", READY + ", stacked on #6"]);
+  // headings but the first
+  assert.equal(card(at(4, READY), at(2, "Merged api#3; the rest", "# State\n\n## web#7: READY, merge after api#3\n\nLabels only.")).then, "## web#7: READY, merge after api#3");
+  // a passing remark doesn't push out the condition
+  assert.equal(card(at(4, READY), at(3, "Merged api#3", "web#7 merges after Sam publishes that."), at(2, "Merged more", "Not touched today: web#7.")).then, "web#7 merges after Sam publishes that. … Not touched today: web#7.");
+  const waits = prBoard({ queue: { red: [item("web PRs #7, #8 rebased on #6, need Sam; #9 is merged", { state: "blocked", blockedOn: "external:sam" })] }, prs: [6, 7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) }).issues.filter((c) => c.waits.length).map((c) => c.key).sort();
+  assert.deepEqual(waits, ["my-web#7", "my-web#8"]);
+});
+
+test("a message without a title or a text doesn't break the board", () => {
+  const items = [item("web#7 BOTH READY (abc1234)", { body: null, tsCreated: hoursAgo(4) }), item(null, { body: "web#7 needs Sam.", tsCreated: hoursAgo(2) }), item(undefined, { body: undefined }), item("", { body: "" })];
+  assert.equal(prBoard({ queue: { red: items }, prs: [webPr()] }).issues[0].stage, "ready");
+  const own = { ...item(null, { body: "web#7 needs Sam." }) };
+  assert.doesNotThrow(() => prBoard({ queue: { red: [own, item("web#7 BOTH READY (abc1234)")] }, prs: [webPr()], branches: { red: [{ seat: "dev-web", repo: "acme/my-web", branch: "b7", committedAt: hoursAgo(1) }] } }));
 });
