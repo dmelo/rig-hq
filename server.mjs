@@ -70,12 +70,13 @@ async function getJson(path, timeout = READ_TIMEOUT_MS) {
 
 // Runs `read` again and again while a page is open, waiting `base` ms after each
 // run, or up to `max` while the daemon is slow. Looked at every second, so a wait
-// set while it was slow ends early when it gets quick.
+// set while it was slow ends early when it gets quick; half a second early counts,
+// or each wait would come out a second long.
 const timed = [];
 const every = (base, max, read) => timed.push({ base, max, read, ended: Date.now(), busy: false });
 function tick() {
   if (!watching()) return;
-  for (const t of timed) if (!t.busy && Date.now() - t.ended >= pace.gap(t.base, t.max)) {
+  for (const t of timed) if (!t.busy && Date.now() - t.ended >= pace.gap(t.base, t.max) - 500) {
     t.busy = true;
     Promise.resolve(t.read()).finally(() => { t.busy = false; t.ended = Date.now(); });
   }
@@ -128,7 +129,7 @@ let fullDue = true, lastFull = 0, reading = false, readTimer = null, timerAt = 0
 // A pass over the rigs that took long is followed by a rest as long as itself (at
 // most RIG_SLOW_MS), or with several busy rigs one pass would follow another.
 const LONG_PASS_MS = 3000;
-let restUntil = 0;
+let restUntil = 0, skipRest = false; // skipRest: a page connected during the pass
 // A failed read (usually the daemon timing out under load) doubles the gap
 // before the next one, up to FULL_MS, so a struggling daemon gets less traffic.
 let gapMs = RIG_MIN_MS;
@@ -180,7 +181,8 @@ async function pump() {
   } finally {
     reading = false;
     const took = Date.now() - began;
-    if (took >= LONG_PASS_MS) restUntil = Date.now() + Math.min(took, RIG_SLOW_MS);
+    if (took >= LONG_PASS_MS && !skipRest) restUntil = Date.now() + Math.min(took, RIG_SLOW_MS);
+    skipRest = false;
     schedule();
   }
 }
@@ -634,11 +636,14 @@ const server = http.createServer(async (req, res) => {
     clients.add(res);
     req.on("close", () => clients.delete(res));
     if (first && !DEMO) { // nothing was read while nobody watched: catch up
-      if (Date.now() - lastFull >= RIG_MIN_MS) { fullDue = true; lastFull = restUntil = 0; }
+      if (Date.now() - lastFull >= RIG_MIN_MS) { fullDue = true; lastFull = restUntil = 0; skipRest = reading; }
       schedule();
       readAsks();
       pollOutboxes({ all: true });
-      if (Date.now() - boardAt >= BOARD_MS) ready.then(refreshBoard);
+      const boardDue = Date.now() - boardAt >= BOARD_MS;
+      if (boardDue) ready.then(refreshBoard);
+      // That was a round of everything: the timers, late by now, start over.
+      for (const t of timed) if (t.read !== refreshBoard || boardDue) t.ended = Date.now();
     }
     return;
   }
