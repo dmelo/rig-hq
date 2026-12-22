@@ -770,3 +770,20 @@ test("a remark inside a list of pull requests doesn't end it", () => {
   const keys = prBoard({ queue: { red: [item("Old web PRs: #7 and #8 superseded (suggest closing), #9 (push) held for Sam", { state: "blocked", blockedOn: "external:sam" })] }, prs: [7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) }).issues.filter((c) => c.waits.length).map((c) => c.key).sort();
   assert.deepEqual(keys, ["my-web#7", "my-web#8", "my-web#9"]);
 });
+
+test("a ready card shows its report's own caveats, however the other pull request is written", () => {
+  const then = (body, o = {}) => prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234)", { body, ...o })] }, prs: [webPr(), webPr({ number: 6, url: "w6", branch: "b6" }), apiPr()] }).issues.find((c) => c.key === "my-web#7").then;
+  for (const s of ["web#7 ships with #6, which has open points.", "It ships with #6, which has open points.", "| my-web#7 | abc1234 | the wording still needs Sam |", "web#7: its last commit is optional, Sam's keep or drop.", "Stacked on #6, no CI until it moves to main."]) assert.equal(then("All green.\n" + s), s);
+  for (const s of ["web#7 is at abc1234, CI green.", "my-web#6 needs a rebase.", "web#7 needs no change."]) assert.equal(then("All green.\n" + s), null, s);
+  // Its heading says no more than the summary; what it goes out with comes first.
+  assert.equal(then("# web#7 READY; api#3 is not\n\nweb#7 is optional this week. Both ship with my-api#3, which is Fix first. web#7 needs Sam. Hold #3."), "Both ship with my-api#3, which is Fix first. … web#7 is optional this week.");
+  assert.match(then("Both of these, " + "with a long remark, ".repeat(20) + "wait: web#7 needs Sam."), /^Both of these/);
+  const gone = prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234)", { tsCreated: hoursAgo(3) }), item("api#3: x", { body: "web#7 merges after api#3", state: "canceled" })] }, prs: [webPr(), apiPr()] });
+  assert.equal(gone.issues.find((c) => c.key === "my-web#7").then, null);
+});
+
+test("lists of pull requests in a team with one repo", () => {
+  const t = parseConfig({ teams: { red: { repos: ["acme/my-web"] } } });
+  const waits = (s) => board({ teams: t, queue: { red: [item(s, { state: "blocked", blockedOn: "external:sam" })] }, prs: [7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) })[0].issues.filter((c) => c.waits.length).map((c) => c.key).sort();
+  for (const s of ["Old web PRs: #7 and #8 superseded (suggest closing), #9 (push) held for Sam", "Old PRs: 7, 8, 9 held for Sam", "PRs 7, 8, 9 are for Sam"]) assert.deepEqual(waits(s), ["my-web#7", "my-web#8", "my-web#9"], s);
+});

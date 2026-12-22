@@ -68,13 +68,13 @@ const NUMBERED = "(?:\\s*#\\s*|\\s+(?:PRs?:?\\s*#?\\s*)?|/pull/)";
 const nameIn = (names) => `(?<![\\w-])(?:${[...names.keys()].map(escape).join("|")})`;
 export const prPattern = (repos) => `${nameIn(namesOf(repos))}${NUMBERED}\\d+`;
 // With one repo, "#7" and "PR 7" can only be its own.
-const prRef = (names) => `(?:(?<![\\w-])(?<name>${[...names.keys()].map(escape).join("|")})${NUMBERED}${new Set(names.values()).size === 1 ? "|(?<![\\w/-])(?:PRs?\\s*#?\\s*|#)" : ""})(?<num>\\d+)(?![\\w:]\\d|\\w)`;
+const prRef = (names) => `(?:(?<![\\w-])(?<name>${[...names.keys()].map(escape).join("|")})${NUMBERED}${new Set(names.values()).size === 1 ? "|(?<![\\w/-])(?:PRs?:?\\s*#?\\s*|#)" : ""})(?<num>\\d+)(?![\\w:]\\d|\\w)`;
 
 // The PRs a summary is about: like leadingKeys, but in a list the repo is named
 // once ("web#7, #8"), each may have its commit or a remark in brackets, and those that come "after" are
 // what the work waits for, not what it is about.
 const WAITS_FOR = /\b(?:after|since|once|(?:stacked|based|depends|depending|builds|waits?|waiting|on top) (?:on|of|for)|on top of)\s+$/i;
-const listed = /^\s*(?:$|[,.;:)]|(?:and|then|not|are|need|ready|merge|merged)\b)/i; // after a bare number that goes on a list, not "3 checks"
+const listed = /^\s*(?:$|[,.;:)]|(?:and|then|not|are|need|held|ready|merge|merged)\b)/i; // after a bare number that goes on a list, not "3 checks"
 function leadingPrs(summary, repos) {
   const names = namesOf(repos), ref = prRef(names);
   const text = String(summary ?? "")
@@ -92,17 +92,16 @@ function leadingPrs(summary, repos) {
       keys.push(key(n.groups.num ?? n.groups.also ?? n.groups.bare));
     }
     // "web PRs: #7 stays, #8 can close": the rest of the list, up to another repo's.
-    if (plural) for (const o of text.slice(at).split(new RegExp(ref, "i"))[0].matchAll(/#(\d+)(?!\w)/g)) if (!WAITS_FOR.test(text.slice(0, at + o.index))) keys.push(key(o[1]));
+    if (plural) for (const o of text.slice(at).split(new RegExp(nameIn(names) + NUMBERED + "\\d", "i"))[0].matchAll(/#(\d+)(?!\w)/g)) if (!WAITS_FOR.test(text.slice(0, at + o.index))) keys.push(key(o[1]));
     if (!WAITS_FOR.test(text.slice(0, m.index))) return [...new Set(keys)];
     first.lastIndex = at;
   }
   return [];
 }
 
-// Every PR a text names; a bare "#8" is of the repo named before it.
-function namedPrs(text, repos) {
+// Every PR a text names; a bare "#8" is of the repo named before it, or of `repo`.
+function namedPrs(text, repos, repo = null) {
   const names = namesOf(repos), out = new Set();
-  let repo = null;
   text = String(text ?? "");
   for (const m of text.matchAll(new RegExp(`${prRef(names)}|#(?<also>\\d+)(?!\\w)`, "gi"))) {
     if (m.groups.name) repo = names.get(m.groups.name.toLowerCase());
@@ -230,7 +229,7 @@ function takenBack(i, pr, siblings, sure, mine, isPr) {
 }
 
 // Not rules, only which sentences are worth showing on a ready card.
-const CAUTION = /\b(?:after|until|till|once|unless|only|wait(?:s|ing)?|hold|held|holding|blocked|depends|stacked|first|not|no CI)\b|n['’]t\b|\bneeds?\b(?!\s+no\b)|\bwith\s+\S*(?:#|\/pull\/)\d/i;
+const CAUTION = /\b(?:after|until|till|once|unless|only|wait(?:s|ing)?|hold|held|holding|blocked|depends|stacked|first|not|optional|no CI)\b|n['’]t\b|\bneeds?\b(?!\s+no\b)|\bwith\s+\S*(?:#|\/pull\/)\d/i;
 const TIED = /\b(?:ships?|goes|go|merges?|lands?|releases?|deploys?)\s+(?:(?:out|together|only)\s+)*with\b|\b(?:depends?|stacked|based)\s+on\b/i;
 
 // `named`: other items that name the PR; they can only take a READY back.
@@ -376,21 +375,27 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
   const naming = new Map(); // key -> every item whose summary names the PR
   for (const t of teams.filter((t) => t.prs)) for (const i of queue[t.rig] ?? []) for (const k of namedPrs(i.summary, t.repos)) if (ownCard.has(k)) naming.set(k, [...(naming.get(k) ?? []), i]);
   // What the lead said of a PR in a message about others, or in a report's text of
-  // what it goes out with: the sentence. key -> [{ at, text, wait }]
+  // what it goes out with: the sentences. key -> [{ at, texts, wait }]
   const passing = new Map();
   for (const t of teams.filter((t) => t.prs)) for (const i of queue[t.rig] ?? []) {
-    if (!involves(i, [`${t.lead}@${t.rig}`])) continue;
+    if (!involves(i, [`${t.lead}@${t.rig}`]) || i.state === "canceled" || i.state === "failed" || i.closureReason === "canceled") continue;
     const about = new Set(leadingPrs(i.summary, t.repos)), at = time(i.tsCreated);
-    const said = new Map(); // key -> the first sentence on it, or the first that says to wait
-    const say = (k, text, wait) => { if (ownCard.has(k) && (!said.has(k) || (wait && !said.get(k).wait))) said.set(k, { at, wait, text: text.trim().replace(/\s+/g, " ").slice(0, 300) }); };
-    for (const s of [String(i.summary ?? ""), ...String(i.body ?? "").replace(/\*\*/g, "").split(/\n+|(?<=[.!?])\s+/)]) {
-      for (const k of namedPrs(s, t.repos)) if (!about.has(k)) say(k, s, CAUTION.test(s));
-      const tied = s === i.summary ? -1 : s.search(TIED);
+    const said = new Map(); // key -> [{ text, wait }], wait: 0 none, 1 a caveat, 2 what it goes out with
+    const say = (k, text, wait) => { if (ownCard.has(k)) said.set(k, [...(said.get(k) ?? []).filter((x) => x.text !== text), { text, wait }]); };
+    const title = String(i.summary ?? "").trim().replace(/\s+/g, " ");
+    for (const s of [title, ...String(i.body ?? "").replace(/\*\*/g, "").split(/\n+|(?<=[.!?])\s+/).filter((s) => !/^\s*#+\s/.test(s))].map((s) => s.trim().replace(/\s+/g, " "))) {
+      // Of a PR it reports, only a caveat in the text; the card shows the summary.
+      for (const k of namedPrs(s, t.repos)) if (!about.has(k) || (s !== title && CAUTION.test(s))) say(k, s, CAUTION.test(s) ? 1 : 0);
+      const tied = s === title ? -1 : s.search(TIED);
       if (tied < 0) continue;
       const which = namedPrs(s.slice(0, tied), t.repos); // none: "both", "it"
-      for (const k of about) if ((!which.length || which.includes(k)) && namedPrs(s.slice(tied), t.repos).some((o) => o !== k)) say(k, s, true);
+      for (const k of about) if ((!which.length || which.includes(k)) && namedPrs(s.slice(tied), t.repos, (which.at(-1) ?? k).split("#")[0]).some((o) => o !== k)) say(k, s, 2);
     }
-    for (const [k, x] of said) passing.set(k, [...(passing.get(k) ?? []), x]);
+    // Two caveats at most, or else its first sentence.
+    for (const [k, all] of said) {
+      const waits = all.filter((x) => x.wait).toSorted((a, b) => b.wait - a.wait).slice(0, 2);
+      passing.set(k, [...(passing.get(k) ?? []), { at, wait: waits.length > 0, texts: (waits.length ? waits : all.slice(0, 1)).map((x) => x.text.slice(0, 300)) }]);
+    }
   }
   // A branch with no PR: two teams' "fix/login" are two cards.
   const branchKey = (t, b) => `${t.rig} ${b.branch}`, branchCards = new Map(); // key -> branch
@@ -543,7 +548,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
       blockers, waits: waits.map((b) => ({ ...b, sinceReady: stage === "ready" && time(b.since) > readyAt })),
       // The rules can't know every way to say "wait": a ready card shows the lead's last words.
       said: stage === "ready" ? stripKey(word?.summary, t.issues) || null : null,
-      then: [...new Set(then.map((x) => x.text))].join(" … ") || null,
+      then: [...new Set(then.flatMap((x) => x.texts))].join(" … ") || null,
       quiet: !settled && lastAt > 0 && now - lastAt > QUIET_MS,
       lastAt: lastAt ? new Date(lastAt).toISOString() : null,
       seats: [...new Set(e.branches.map((b) => b.seat))],
