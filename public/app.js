@@ -64,8 +64,8 @@ function layout() {
   const seatCount = world.rigs.reduce((n, r) => n + r.seats.length, 0);
   const list = [
     { kind: "boss", w: BOSS_W, h: BOSS_H },
-    coffeeRoom(seatCount),
     ...[...world.rigs].sort((a, b) => a.name.localeCompare(b.name)).map(rigRoom),
+    coffeeRoom(seatCount), // last: it's big and says the least
   ];
   // Pack rooms into bands: a row above a hallway, a row below it.
   bands = [];
