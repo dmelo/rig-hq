@@ -52,8 +52,8 @@ const clients = new Set();
 // when the host is busy; a slow answer is still better than none.
 const READ_TIMEOUT_MS = 30000;
 const isTimeout = (e) => e?.name === "TimeoutError" || e?.name === "AbortError";
-async function getJson(path) {
-  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+async function getJson(path, timeout = READ_TIMEOUT_MS) {
+  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(timeout) });
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
   return res.json();
 }

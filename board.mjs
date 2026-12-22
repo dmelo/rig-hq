@@ -84,11 +84,15 @@ const refTo = (pr) => {
 const COMMIT = /\b[0-9a-f]{7,40}\b/g;
 const FOLLOWS = /^\s*(?:$|[:,.;@!–—-]|(?:at|again|to merge|to test|urgent)\b)/i; // what may come after a report's READY
 const LINKS = /(?:\s|@|\b(?:at|is|are|now)\b|\b[0-9a-f]{7,40}\b)+$/; // between a PR and its READY
-const DOUBT = /\b(?:not|never|no longer|needs?|missing|pending|wait\w*|until|once|when|if|unless|but|except|still|block\w*|fail\w*|hold)\b|n['’]t\b/i;
-const NOT_READY = /\b(?:not|never|no longer|almost|nearly|withdr[ae]w\w*|retract\w*|revok\w*|hold)\b|n['’]t\b/i;
+const DOUBT = /\b(?:not|never|no longer|needs?|missing|pending|wait\w*|until|once|when|if|after|assuming|provided|unless|but|except|still|block\w*|fail\w*|hold)\b|n['’]t\b|\?/i;
+const TAKES_BACK = "withdraw(?:s|n|ing)?|withdrew|retract(?:s|ed|ing)?|revok(?:e|es|ed|ing)";
+const NOT_READY = new RegExp(`\\b(?:not|never|no longer|almost|nearly|${TAKES_BACK}|hold)\\b|n['’]t\\b`, "i");
 // The same, only where it can't be about anything else.
-const SURELY_NOT = /(?:\b(?:not|never|almost|nearly|no longer)|n['’]t)\s+(?:yet\s+|quite\s+)?ready\b|\b(?:withdr[ae]w\w*|retract\w*|revok\w*)\b|(?:\b(?:not|never)|n['’]t)\s+merge\b/i;
-const clauses = (text) => text.replace(/\([^()]*\)/g, " ").split(/[;\n]|\.(?=\s|$)/);
+const SURELY_NOT = new RegExp("(?:\\b(?:not|never|almost|nearly|no longer)|n['’]t)\\s+(?:yet\\s+|quite\\s+)?ready\\b|(?:\\b(?:not|never)|n['’]t)\\s+merge\\b"
+  + `|\\b(?:${TAKES_BACK})\\s+(?:the\\s+|its\\s+)?ready\\b|\\bready\\s+(?:is\\s+|was\\s+)?(?:${TAKES_BACK})\\b`, "i");
+const CONDITION = /^\(\s*(?:after|assuming|provided|once|when|if|until|unless|pending|waiting|blocked|but)\b/i;
+// Remarks in brackets are left out, unless they take the READY back.
+const clauses = (text) => text.replace(/\([^()]*\)/g, (r) => (SURELY_NOT.test(r) || CONDITION.test(r) ? " but not ready " : " ")).split(/[;\n]|\.(?=\s|$)/);
 
 // Whether a summary has a report for this PR. Each PR needs a mention of its own,
 // in the same clause as READY, with nothing after it that qualifies it.
@@ -100,8 +104,9 @@ function covers(summary, pr, siblings) {
     if (!FOLLOWS.test(after) && after.search(any) !== 1) return false;
     // PRs first: "api 3 + web 7 READY" is about those only.
     const list = new RegExp(`(?:(?:${any.source})|[\\s+,&>/@]|#\\d+|\\b(?:and|at|then)\\b|\\b[0-9a-f]{7,40}\\b)*$`).exec(before)[0];
-    if (any.test(list)) return me.test(list) && plain(after);
-    if (!/(?:^|[\d:,;.–—-]|\bfollow-ups?)\s*$/.test(before)) return false; // "withdrawing READY", "almost READY"
+    const refs = list.search(any), lead = refs < 0 ? before : before.slice(0, before.length - list.length + refs);
+    if (!/(?:^|[\d:,;.–—-]|\bfollow-ups?)\s*$/.test(lead)) return false; // "withdrawing READY", "is web 7 READY"
+    if (refs >= 0) return me.test(list) && plain(after);
     const first = after.match(COMMIT)?.[0];
     if (first && !any.test(after.slice(0, after.indexOf(first))) && pr.head.startsWith(first)) return plain(after); // "READY at abc1234"
     const at = me.exec(after);
@@ -159,8 +164,8 @@ function forBoss(boss) {
   return new RegExp(`(?:^|\\b(?:waiting|blocked) (?:on|for)\\s+)(?:external:)?(?:${names})(?![\\p{L}\\p{N}])`, "iu");
 }
 
-// A seat that parked its item until the merge ("external:merge of web#7").
-const FOR_MERGE = /^(?:external:)?\s*(?:waiting (?:on|for) )?(?:the )?(?:merge|release|deploy)(?!\s+conflict)\b/i;
+const isPerson = (session, boss) => /^human(?:$|-)/i.test(seatOf(session)) || forBoss(boss).test(seatOf(session));
+
 const QITEM = /^qitem-[\w-]+$/;
 // Where an item went on when it was handed to someone or replaced: the next
 // item's id, or null when it ended there.
@@ -192,8 +197,11 @@ export function missingItems(queue, others = []) {
 function blockersOf(items, all, boss, pattern) {
   const you = forBoss(boss);
   const find = index(all);
-  const isBoss = (session) => /^human(?:$|-)/i.test(seatOf(session)) || you.test(seatOf(session));
-  return items.filter((i) => i.state === "blocked").map((i) => {
+  const isBoss = (session) => isPerson(session, boss);
+  const forThem = (i) => (i.state === "pending" || i.state === "in-progress") && isBoss(i.destinationSession);
+  const seen = new Set();
+  return items.filter((i) => i.state === "blocked" || forThem(i)).map((i) => {
+    if (forThem(i)) return { you: true, on: null, text: (stripKey(i.summary, pattern) || i.summary || "").slice(0, 300), from: seatOf(i.sourceSession), since: i.tsCreated ?? null };
     const on = String(i.blockedOn ?? "").trim();
     const target = find(on).item;
     if (target?.state === "done") return null; // what it waited for has closed
@@ -204,8 +212,9 @@ function blockersOf(items, all, boss, pattern) {
     const text = asked ? stripKey(target.summary, pattern) || target.summary || "" : lost ? `${who}'s part ${target.state === "failed" ? "" : "was "}${target.state}: ${target.summary ?? ""}` : target ? `waiting on ${who}: ${target.summary ?? ""}`
       : QITEM.test(on) ? "waiting on another queue item" : on.replace(/^external:/, "") || i.summary || "no reason given";
     const forYou = asked || (!target && you.test(on));
-    return { you: forYou, merge: !target && FOR_MERGE.test(on), text: (forYou ? whatIsLeft(text, boss) : text).trim().slice(0, 300), from: seatOf(i.destinationSession), since: i.waiting?.lastMeaningfulChange?.at ?? i.tsUpdated ?? i.tsCreated ?? null };
-  }).filter(Boolean).sort((a, b) => time(b.since) - time(a.since));
+    return { you: forYou, on: target ? null : on, text: (forYou ? whatIsLeft(text, boss) : text).trim().slice(0, 300), from: seatOf(i.destinationSession), since: i.waiting?.lastMeaningfulChange?.at ?? i.tsUpdated ?? i.tsCreated ?? null };
+  }).filter(Boolean).sort((a, b) => time(b.since) - time(a.since))
+    .filter((b) => !b.you || (!seen.has(b.text) && seen.add(b.text))); // an ask, and the item that waits for its answer
 }
 
 const stripKey = (text, pattern) => String(text ?? "")
@@ -289,10 +298,11 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     const statuses = keys.map((k) => tracker[k]).filter(Boolean);
     const jira = statuses.length ? { status: (statuses.find((s) => !s.done) ?? statuses[0]).status, done: statuses.length === keys.length && statuses.every((s) => s.done) } : null;
 
-    // Waiting for the merge of this very work is no reason not to merge it.
-    const refs = new RegExp(all.map(refTo).join("|") || "(?!)");
-    const ownMerge = (b) => b.merge && (refs.test(b.text) || !/#\d|\s\d+\b/.test(b.text));
-    const queueBlocks = blockersOf(items, everything, boss, t.issues).filter((b) => !ownMerge(b));
+    // A seat that parked its item until the merge of this very work ("external:merge
+    // of web#7") is no reason not to merge it.
+    const own = [...open.map(refTo), ...keys.map((k) => `${escape(k)}(?!\\w)`)].join("|"), step = "(?:merge|release|deploy)";
+    const ownMerge = new RegExp(`^(?:external:)?\\s*(?:waiting (?:on|for) )?(?:the )?(?:${step}(?: (?:of |for )?(?:${own}))?|(?:${own})[\\s-]*${step})\\s*(?:$|[;,.(])`, "i");
+    const queueBlocks = blockersOf(items, everything, boss, t.issues).filter((b) => !(open.length && b.on && ownMerge.test(b.on)));
     // A wait written before the merge was usually for the merge itself.
     const waits = queueBlocks.filter((b) => b.you && (open.length || time(b.since) > lastMerge));
 
@@ -308,7 +318,8 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
 
     // Taken up again: work given out, or stuck, since the last merge (not its last steps).
     const old = now - lastMerge > DONE_DAYS * DAY;
-    const again = merged.length > 0 && (items.some((i) => (i.state === "pending" || i.state === "in-progress") && time(i.tsCreated) > lastMerge)
+    const again = merged.length > 0 && (items.some((i) => (i.state === "pending" || i.state === "in-progress") && time(i.tsCreated) > lastMerge
+        && !leads.includes(i.destinationSession) && !isPerson(i.destinationSession, boss))
       || (old && queueBlocks.some((b) => !b.you && time(b.since) > lastMerge)));
 
     let stage;
@@ -386,6 +397,6 @@ export function checksOf(rollup) {
   const states = all.filter((c) => !replaced(c)).map((c) => c.conclusion || c.state || c.status);
   if (!states.length) return null;
   if (states.some((s) => ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(s))) return "failing";
-  if (states.some((s) => ["PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"].includes(s))) return "pending";
-  return "passing";
+  const ran = states.filter((s) => !["SKIPPED", "NEUTRAL"].includes(s));
+  return !ran.length ? null : ran.every((s) => s === "SUCCESS") ? "passing" : "pending"; // STALE too: it never gave a result
 }

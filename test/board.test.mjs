@@ -431,8 +431,39 @@ test("a branch can write the key in lower case", () => {
 });
 
 test("an issue taken up again after its merge is being built", () => {
-  const at = (h, o) => board({ prs: [pr({ state: "merged", mergedAt: hoursAgo(h) })], queue: { red: [item("AB-1: regression, redo", { state: "in-progress", ...o })] } })[0].issues[0]?.stage;
+  const at = (h, o) => board({ prs: [pr({ state: "merged", mergedAt: hoursAgo(h) })], queue: { red: [item("AB-1: regression, redo", { state: "in-progress", destinationSession: "dev-web@red", ...o })] } })[0].issues[0]?.stage;
   assert.deepEqual([at(240), at(48)], ["building", "building"]);
   assert.equal(at(0.5), "done"); // from before the merge: its last steps
   assert.equal(at(240, { state: "blocked", blockedOn: "dev-api: schema" }), "building");
+});
+
+test("a caveat in brackets, a question or a request isn't a READY", () => {
+  for (const s of ["AB-1 READY: web#7 at abc1234 (do not merge: loses data)", "AB-1 READY: web#7 at abc1234 (not ready until QA passes)", "AB-1: web 7 READY @abc1234 (after api 3 merges)",
+    "AB-1: is web#7 READY at abc1234?", "AB-1: confirm web#7 READY at abc1234", "AB-1: rejected web#7 READY at abc1234", "AB-1: web 7 READY @abc1234 after the migration lands", "AB-1: web 7 READY @abc1234 assuming QA passes", "AB-1 READY? web#7 at abc1234"])
+    assert.equal(says(s), null, s);
+  for (const s of ["AB-1 READY: web#7 at abc1234, withdrawal limits enforced", "AB-1 READY: web#7 at abc1234, revoked tokens return 401", "AB-1: web 7 READY @abc1234 (merge after 5, never signs anyone out)"])
+    assert.equal(says(s), "ready", s);
+  assert.equal(says("AB-1: withdrawal limits QA passed", "", pr(), [before]), "ready");
+});
+
+test("only this issue's own merge is no blocker, and only before it", () => {
+  const c = (blockedOn, prs = [pr()]) => only({ prs, queue: { red: [item("AB-1 READY: web 7 at abc1234", { tsCreated: hoursAgo(5) }), item("AB-1: release", { state: "blocked", blockedOn })] } });
+  for (const on of ["external:web#7-merge", "web#7 merge", "external:merge of AB-1", "merge of web#7; then deploy"]) assert.equal(c(on).stage, "ready", on);
+  for (const on of ["external:merge of AB-5", "release of the payments service", "external:web#9-merge"]) assert.deepEqual([c(on).stage, c(on).blockers.length], ["review", 1], on);
+  assert.equal(c("external:merge", []).blockers.length, 1);
+  assert.equal(c("external:deploy approval from ops", [pr({ state: "merged", mergedAt: hoursAgo(3) })]).blockers.length, 1);
+});
+
+test("a note to the lead or a question for the boss doesn't reopen a merged issue", () => {
+  const c = (o) => only({ prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })], queue: { red: [item("AB-1: rotate the key", { state: "pending", ...o })] } });
+  assert.equal(c({}).stage, "done"); // to pm-lead
+  const asked = c({ destinationSession: "human-sam@kernel" });
+  assert.deepEqual([asked.stage, asked.waits.map((w) => w.text)], ["done", ["rotate the key"]]);
+  assert.equal(c({ destinationSession: "dev-web@red" }).stage, "building");
+});
+
+test("checks that gave no result aren't a pass", () => {
+  assert.equal(checksOf([{ conclusion: "STALE" }]), "pending");
+  assert.equal(checksOf([{ conclusion: "SKIPPED" }, { conclusion: "NEUTRAL" }]), null);
+  assert.equal(checksOf([{ conclusion: "SUCCESS" }, { conclusion: "SKIPPED" }]), "passing");
 });

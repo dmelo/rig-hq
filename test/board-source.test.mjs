@@ -13,7 +13,7 @@ for (const cmd of ["gh", "git"]) {
 }
 process.env.PATH = bin + delimiter + process.env.PATH;
 process.env.FAKE = answers;
-const { boardReader } = await import("../board-source.mjs");
+const { boardReader, parseConfig } = await import("../board-source.mjs");
 
 const HEAD = "abc1234" + "0".repeat(33), ago = (h) => new Date(Date.now() - h * 3600e3).toISOString();
 const team = { rig: "red", issues: "AB-\\d+", url: null, lead: "pm-lead", repos: ["acme/web"], jira: false };
@@ -76,4 +76,37 @@ test("a repo's name matches whatever its capitals", async () => {
   fake(`(a) => [0, a[0] === "api" ? '{"data":{"k0":{"nodes":[]}}}' : "[]"]`, `(a) => a[2] === "branch" ? [0, "AB-1\\n"] : a[2] === "remote" ? [0, "git@github.com:Acme/Web.git\\n"] : a[2] === "log" ? [0, "${ago(1)}\\n"] : [0, "1\\n"]`);
   const b = await reader({ items: [] }, [{ seat: "dev-web", cwd: dir }])([team]);
   assert.deepEqual(b.teams[0].issues.map((c) => c.seats), [["dev-web"]]);
+});
+
+test("after the first read, only what changed is asked for", async () => {
+  fake(`(a) => [0, a.includes("open") ? ${JSON.stringify(JSON.stringify([pr({})]))} : "[]"]`);
+  const asked = [], ready = item("AB-1 READY: web#7 at abc1234"), back = item("AB-1 not READY: loses data", { qitemId: "qitem-2", tsCreated: ago(0), tsUpdated: ago(0) });
+  const answers = [[ready], [back], new Error("too slow"), []];
+  const read = boardReader({ boss: "Sam", folders: () => ({}), getJson: async (path) => { asked.push(path); const a = answers.shift(); if (a instanceof Error) throw a; return a; } });
+  const stage = async () => { const b = await read([team]); return [b.teams[0].issues[0].stage, b.stale.length]; };
+  assert.deepEqual([await stage(), await stage(), await stage(), await stage()], [["ready", 0], ["review", 0], ["review", 1], ["review", 0]]);
+  assert.ok(!asked[0].includes("updatedSince"));
+  const since = new Date(new URL(asked[1], "http://x").searchParams.get("updatedSince"));
+  assert.ok(since < new Date(ready.tsUpdated) && since > new Date(ago(1.1)));
+  assert.ok(new URL(asked[3], "http://x").searchParams.get("updatedSince") > since.toISOString());
+});
+
+test("until a team's queue has been read once, its board isn't guessed", async () => {
+  fake(`(a) => [0, a.includes("open") ? ${JSON.stringify(JSON.stringify([pr({})]))} : "[]"]`);
+  const b = await boardReader({ boss: "Sam", folders: () => ({}), getJson: async () => { throw new Error("too slow"); } })([team]);
+  assert.deepEqual([b.teams, b.unsure, b.updatedAt], [[], true, null]);
+});
+
+test("one PR's checks failing to load doesn't lose the repo", async () => {
+  const run = (conclusion, h) => ({ name: "title", workflowName: "Lint", conclusion, startedAt: ago(h) });
+  const list = JSON.stringify([pr({ statusCheckRollup: [run("FAILURE", 2), run("SUCCESS", 1)] }), pr({ number: 8, url: "u8", title: "AB-2: other", headRefName: "AB-2" })]);
+  fake(`(a) => a[1] === "checks" ? [1, ""] : [0, a.includes("open") ? ${JSON.stringify(list)} : "[]"]`);
+  const b = await reader({ items: [item("AB-1 + AB-2: go")] })([team]);
+  assert.deepEqual([b.teams[0].issues.map((c) => c.prs.map((p) => [p.number, p.checks])).sort(), b.stale], [[[[7, "failing"]], [[8, null]]], []]);
+});
+
+test("bare numbers can't be two trackers' keys at once", () => {
+  const cfg = (b) => ({ teams: { red: { issues: "#\\d+", repos: ["acme/web"] }, blue: { issues: "#\\d+", repos: b } } });
+  assert.throws(() => parseConfig(cfg(["acme/api"])), /red and blue/);
+  assert.equal(parseConfig(cfg(["acme/web"])).length, 2);
 });

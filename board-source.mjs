@@ -11,6 +11,7 @@ import { checksOf, deriveBoard, unclearChecks, missingItems } from "./board.mjs"
 
 export const CONFIG_PATH = process.env.RIG_HQ_BOARD
   || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "rig-hq", "board.json");
+const FIRST_READ_MS = 90000; // a busy daemon takes a while over a whole queue
 const SEARCH_AGAIN_MS = 3600e3;
 const QUEUE_LIMIT = 1000, OPEN_LIMIT = 300, PAST_LIMIT = 200; // the daemon lists a rig's open items first, whatever their age
 
@@ -37,6 +38,10 @@ export function parseConfig(raw) {
     return { rig, issues: t.issues, url: t.url ?? null, lead: t.lead ?? "pm-lead", repos, jira: t.jira === true };
   });
   if (!teams.length) throw new Error("board config: no teams");
+  // "#12" says nothing about whose 12 it is.
+  const bare = teams.filter((t) => new RegExp(`^(?:${t.issues})$`).test("#1") || new RegExp(`^(?:${t.issues})$`).test("1"));
+  const other = bare.find((t) => [...t.repos].sort().join() !== [...bare[0].repos].sort().join());
+  if (other) throw new Error(`board config: ${bare[0].rig} and ${other.rig} both use bare numbers as issue keys, for different repos`);
   return teams;
 }
 
@@ -60,7 +65,13 @@ async function allChecks(repo, number) {
 const ghPrs = async (repo, args) => {
   const list = JSON.parse(await run("gh", ["pr", "list", "-R", repo, ...args]));
   await Promise.all(list.filter((p) => p.state === "OPEN" && (p.statusCheckRollup?.length >= LISTED_CHECKS || unclearChecks(p.statusCheckRollup ?? [])))
-    .map(async (p) => { p.checks = await allChecks(repo, p.number); }));
+    .map(async (p) => {
+      try { p.checks = await allChecks(repo, p.number); } catch {
+        // Go by the list; if that is cut short, a pass isn't known to be one.
+        const listed = checksOf(p.statusCheckRollup);
+        p.checks = p.statusCheckRollup.length >= LISTED_CHECKS && listed === "passing" ? "pending" : listed;
+      }
+    }));
   return list.map(toPr(repo));
 };
 
@@ -121,6 +132,21 @@ export function boardReader({ getJson, folders, boss }) {
   const searched = new Map(); // key -> { at, prs }: merged PRs too old for the PR list
   const settledBranch = new Map(); // "repo branch" -> PRs of a branch too old for the PR list
 
+  // A rig's queue in full the first time, a big read for the daemon; then only the
+  // items that changed since the newest one here.
+  const queues = new Map(); // rig -> Map(id -> item)
+  async function readQueue(rig) {
+    const path = `/api/queue/list?rig=${encodeURIComponent(rig)}&limit=${QUEUE_LIMIT}`;
+    const had = queues.get(rig);
+    const newest = had && Math.max(0, ...[...had.values()].map((i) => Date.parse(i.tsUpdated ?? i.tsCreated) || 0));
+    const changed = newest ? await getJson(`${path}&updatedSince=${encodeURIComponent(new Date(newest - 60000).toISOString())}`) : null;
+    // As many as fit: there may be more, so start over.
+    const all = changed && changed.length < QUEUE_LIMIT ? had : new Map();
+    for (const i of all === had && had ? changed : await getJson(path, FIRST_READ_MS)) all.set(i.qitemId, i);
+    queues.set(rig, all);
+    return [...all.values()];
+  }
+
   return async function readBoard(teams) {
     const stale = [], failed = new Set();
     const keep = async (name, read) => {
@@ -133,12 +159,14 @@ export function boardReader({ getJson, folders, boss }) {
     const [lists] = await Promise.all([
       Promise.all(repos.map((r) => keep(r, () => listPrs(r)))),
       ...teams.map(async (t) => {
-        queue[t.rig] = await keep(`${t.rig}'s queue`, () => getJson(`/api/queue/list?rig=${encodeURIComponent(t.rig)}&limit=${QUEUE_LIMIT}`));
+        queue[t.rig] = await keep(`${t.rig}'s queue`, () => readQueue(t.rig));
         const seen = await Promise.all((where[t.rig] ?? []).map(async ({ seat, cwd }) => ({ seat, ...(await keep(`${seat}@${t.rig}'s checkout`, () => checkout(cwd))) })));
         // GitHub takes a repo's name in any case; the config's spelling is the one used here.
         branches[t.rig] = seen.map((b) => ({ ...b, repo: named(b.repo, t.repos) })).filter((b) => b.branch && b.repo);
       }),
     ]);
+    // Without a team's queue, its READY reports and blockers are unknown, not absent.
+    if (teams.some((t) => !kept.has(`${t.rig}'s queue`))) return { teams: [], updatedAt: null, stale, error: null, unsure: true };
     // GitHub works out conflicts when asked and answers UNKNOWN meanwhile (after
     // every merge to main, too). Until it knows, the last answer for the same
     // commit stands; `unsure` asks for another read soon.
