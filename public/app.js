@@ -22,6 +22,7 @@ let world = { rigs: [], daemonOk: true, error: null, updatedAt: null, boss: "You
 // ?boss=Name in the URL overrides the server's RIG_HQ_BOSS for this page.
 const bossName = () => new URLSearchParams(location.search).get("boss") || world.boss || "You";
 let history = [];
+let board = null; // the work board, or null when it isn't set up
 const chars = new Map(); // session -> character
 const needSince = new Map(); // session -> ms when it started needing the boss
 const idleSince = new Map(); // session -> ms when it went idle (0 = already idle when the page opened)
@@ -395,6 +396,27 @@ function drawHallways() {
   }
 }
 
+// A pin's colour is the first thing to know about the issue.
+const PIN = { blocked: "#e5534b", you: "#f2b84b", ready: "#3fb37a", moving: "#8d93a3" };
+const pinOf = (c) => (c.blockers.length ? "blocked" : c.stage === "ready" ? "ready" : c.waits.length ? "you" : "moving");
+const active = (t) => t.issues.filter((c) => c.stage !== "done");
+const teamOf = (rig) => board?.teams.find((t) => t.rig === rig);
+const boardRect = () => ({ x: boss.x + boss.w - 56, y: boss.iy + 1, w: 40, h: 27 });
+
+// The corkboard on the boss's wall: a row of pins per team, one per issue in
+// flight. Click it for the whole board.
+function drawCorkboard(hover) {
+  const b = boardRect();
+  R(b.x, b.y, b.w, b.h, hover ? "#f2b84b" : "#5a3d27"); R(b.x + 1, b.y + 1, b.w - 2, b.h - 2, "#c69a63");
+  const rows = board.teams.filter((t) => t.rig).slice(0, 5);
+  const rowH = Math.min(8, Math.floor((b.h - 4) / Math.max(1, rows.length)));
+  rows.forEach((t, i) => {
+    const y = b.y + 3 + i * rowH;
+    R(b.x + 3, y, 3, 3, `hsl(${hash(t.rig) % 360} 45% 40%)`); // the team's room colour
+    active(t).slice(0, 7).forEach((c, k) => { R(b.x + 8 + k * 4, y, 3, 3, PIN[pinOf(c)]); R(b.x + 8 + k * 4, y + 3, 3, 1, "#0003"); });
+  });
+}
+
 function drawBoss(now) {
   const r = boss;
   drawRoomShell(r, "#6b4f3a", "#5f4533", "#cdbb9c", `BOSS · ${bossName()}`, queueOrder().length ? `${queueOrder().length} waiting` : "all clear");
@@ -402,6 +424,7 @@ function drawBoss(now) {
   R(r.ix + 22, r.iy + 2, 16, 20, "#5a3d27"); for (let k = 0; k < 3; k++) R(r.ix + 24, r.iy + 4 + k * 6, 12, 3, ["#c9a46a", "#8fb3c9", "#b36a5e"][k]); // bookshelf
   plant(r.x + r.w - 10, r.iy + 14);
   R(r.x + r.w - 32, r.y + r.h - 16, 22, 9, "#3d4a6b"); R(r.x + r.w - 32, r.y + r.h - 18, 22, 3, "#4f5f88"); // sofa
+  if (board) drawCorkboard(overBoard);
   const anyNeed = queueOrder().length > 0;
   R(r.desk.x - 6, r.desk.y - 14, 12, 5, "#3b2b1f"); // chair back
   drawPerson(r.desk.x, r.desk.y + 2, "down", { shirt: "#22262e", tie: "#f2b84b", pants: "#22262e", hair: "#2b1d14", skin: "#e0ac7e", crown: true, seated: true, typing: !anyNeed, phase: 0.3 });
@@ -437,8 +460,11 @@ function drawRig(r, now, here) {
   const h = hash(r.rig.name) % 360;
   const working = r.rig.seats.filter((s) => s.state === "running").length;
   const unverified = r.rig.seats.filter((s) => s.unverified).length;
+  const mine = teamOf(r.rig.name), going = mine ? active(mine) : [];
+  const nReady = going.filter((c) => c.stage === "ready").length, nBlocked = going.filter((c) => c.blockers.length).length;
+  const work = mine ? ` · ${going.length} issue${going.length === 1 ? "" : "s"}${nReady ? `, ${nReady} ready` : ""}${nBlocked ? `, ${nBlocked} blocked` : ""}` : "";
   drawRoomShell(r, `hsl(${h} 16% 42%)`, `hsl(${h} 16% 38%)`, `hsl(${h} 18% 74%)`, r.rig.name,
-    `${working}/${r.rig.seats.length} working${unverified ? ` · ${unverified} unverified` : ""}${r.rig.staleSince ? ` · as of ${new Date(r.rig.staleSince).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}`);
+    `${working}/${r.rig.seats.length} working${work}${unverified ? ` · ${unverified} unverified` : ""}${r.rig.staleSince ? ` · as of ${new Date(r.rig.staleSince).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}`);
   plant(r.x + r.w - 8, r.iy + 12);
   r.rig.seats.forEach((s, i) => {
     const c = chars.get(s.session); if (!c) return;
@@ -606,11 +632,20 @@ function personAt(e) {
   return null;
 }
 
-canvas.addEventListener("click", (e) => { const c = personAt(e); if (c) openPane(c.seat); });
+let overBoard = false;
+function onBoard(e) {
+  if (!board || !boss) return false;
+  const rect = canvas.getBoundingClientRect(), b = boardRect();
+  const ux = (e.clientX - rect.left) / P, uy = (e.clientY - rect.top) / P;
+  return ux >= b.x && ux < b.x + b.w && uy >= b.y && uy < b.y + b.h;
+}
+
+canvas.addEventListener("click", (e) => { const c = personAt(e); if (c) openPane(c.seat); else if (onBoard(e)) openBoard(); });
 
 canvas.addEventListener("mousemove", (e) => {
   const hit = personAt(e);
-  canvas.style.cursor = hit ? "pointer" : "default";
+  overBoard = !hit && onBoard(e);
+  canvas.style.cursor = hit || overBoard ? "pointer" : "default";
   if (!hit) { tip.hidden = true; return; }
   const s = hit.seat;
   tip.innerHTML = `<b>${esc(s.session)}</b>${esc(s.runtime)} · pod ${esc(s.pod)}<br><i>click to watch their screen</i><br>state: ${esc(s.state)}${s.reason ? ` (${esc(s.reason)})` : ""}${s.unverified ? `<br>daemon flag: ${esc(s.unverified)} (seat is alive; clear it with <code>rig seat clear-attention</code>)` : ""}<br>work: ${s.inProgress} in progress, ${s.pending} pending${s.lastActivityAt ? `<br>last event ${ago(Date.parse(s.lastActivityAt))} ago` : ""}${s.attach ? `<br><code>${esc(s.attach)}</code>` : ""}`;
@@ -619,7 +654,86 @@ canvas.addEventListener("mousemove", (e) => {
   tip.style.left = `${Math.min(e.clientX - fr.left + canvas.parentElement.scrollLeft + 14, canvas.parentElement.scrollLeft + fr.width - 330)}px`;
   tip.style.top = `${e.clientY - fr.top + canvas.parentElement.scrollTop + 14}px`;
 });
-canvas.addEventListener("mouseleave", () => (tip.hidden = true));
+canvas.addEventListener("mouseleave", () => { tip.hidden = true; overBoard = false; });
+
+// -------------------------------------------------------------- work board
+
+// One row per team, one column per stage. A card says what is in its way; click
+// it for the rest. The server works all of it out (board.mjs); nothing here is
+// editable.
+const boardEl = document.getElementById("board");
+const boardOpen = document.getElementById("board-open");
+const STAGES = [["building", "Building"], ["review", "In review"], ["ready", "Ready for you"], ["done", "Merged, last 7 days"]];
+const openCards = new Set();
+let showLoose = false;
+const allDone = new Set(); // teams whose merged column is shown in full
+const DONE_SHOWN = 3; // so one team's merged work doesn't push the next team off the screen
+
+const link = (url, text) => (url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>` : esc(text));
+const DECLARED = { ready: "reported ready", changed: "changed since reported ready" };
+const prLine = (p) => `<li>${link(p.url, `${p.repo}#${p.number}`)} <span>${esc([p.state === "open" ? (p.draft ? "draft" : "open") : p.state,
+  p.state === "open" && p.checks ? `CI ${p.checks}` : null, p.conflict ? "merge conflict" : null, DECLARED[p.declared]].filter(Boolean).join(" · "))}</span></li>`;
+
+function cardHtml(c) {
+  const why = c.blockers[0] ? ["blocked", `Blocked: ${c.blockers[0].text}`]
+    : c.stage !== "ready" && c.waits[0] ? ["you", `${c.stage === "done" ? "Left for you" : "Waiting on you"}: ${c.waits[0].text}`] : null;
+  const note = c.stage === "review" ? (c.ready.count && c.ready.count === c.ready.of ? "reported ready" : c.prs.some((p) => p.declared === "changed") ? "changed since reported ready"
+    : c.ready.of > 1 ? `${c.ready.count} of ${c.ready.of} PRs ready` : "") : "";
+  const open = openCards.has(c.key);
+  const more = !open ? "" : `<div class="more">
+    ${c.prs.length ? `<ul>${c.prs.map(prLine).join("")}</ul>` : "<p>No pull request yet.</p>"}
+    ${c.branches.length ? `<p>${c.branches.map((b) => `${esc(b.seat)} has ${esc(b.branch)} checked out in ${esc(b.repo)}`).join("<br>")}</p>` : ""}
+    ${[...c.blockers.map((b) => ["Blocked", b]), ...c.waits.map((b) => ["You", b])].map(([k, b]) => `<p><b>${k}:</b> ${esc(b.text)}${b.since ? ` <i>(${esc(b.from)}, ${ago(Date.parse(b.since))} ago)</i>` : ""}</p>`).join("")}
+    ${c.latest ? `<p><b>Latest:</b> ${esc(c.latest.from)} → ${esc(c.latest.to)}, ${ago(Date.parse(c.latest.at))} ago: ${esc(c.latest.summary)}</p>` : ""}</div>`;
+  return `<article class="${pinOf(c)}${open ? " open" : ""}" data-key="${esc(c.key)}" tabindex="0" aria-expanded="${open}">
+    <div class="top"><b>${link(c.url, [c.key, ...c.also].join(", "))}</b><span>${c.quiet ? "quiet · " : ""}${c.lastAt ? ago(Date.parse(c.lastAt)) : ""}</span></div>
+    <div class="title">${esc(c.title ?? "")}</div>
+    ${note ? `<div class="note">${esc(note)}</div>` : ""}${why ? `<div class="why ${why[0]}">${esc(why[1])}</div>` : ""}${more}</article>`;
+}
+
+function renderBoard() {
+  boardOpen.hidden = !board;
+  if (!board) { boardEl.hidden = true; return; }
+  const teams = board.teams.filter((t) => t.rig), loose = board.teams.find((t) => !t.rig)?.issues ?? [];
+  const all = teams.flatMap(active);
+  boardOpen.textContent = `Work board: ${all.length} in flight, ${all.filter((c) => c.stage === "ready").length} ready`;
+  if (boardEl.hidden) return;
+  document.getElementById("board-note").textContent = board.error ? `board: ${board.error}`
+    : `${board.updatedAt ? `as of ${new Date(board.updatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "reading…"}${board.stale.length ? ` · not refreshed: ${board.stale.join("; ")}` : ""}`;
+  const body = document.getElementById("board-body"), top = body.scrollTop;
+  body.innerHTML = `<div class="grid"><div></div>${STAGES.map(([, name]) => `<h3>${name}</h3>`).join("")}
+    ${teams.map((t) => `<h4 style="--team: hsl(${hash(t.rig) % 360} 45% 55%)">${esc(t.rig)}</h4>${STAGES.map(([s, name]) => {
+      const cards = t.issues.filter((c) => c.stage === s);
+      if (s === "done") cards.sort((a, b) => (b.waits.length > 0) - (a.waits.length > 0)); // what's left for you first
+      const cut = s === "done" && !allDone.has(t.rig) ? cards.slice(0, DONE_SHOWN) : cards;
+      const more = s === "done" && cards.length > DONE_SHOWN ? `<button class="toggle" data-rig="${esc(t.rig)}">${allDone.has(t.rig) ? "Show fewer" : `Show ${cards.length - DONE_SHOWN} more`}</button>` : "";
+      return `<section data-stage="${name}">${cut.map(cardHtml).join("")}${more}</section>`;
+    }).join("")}`).join("")}</div>
+    ${loose.length ? `<button id="loose" class="toggle">${showLoose ? "Hide" : "Show"} ${loose.length} open with no team</button>${showLoose ? `<div class="loose">${loose.map(cardHtml).join("")}</div>` : ""}` : ""}`;
+  body.scrollTop = top;
+}
+
+function openBoard() { boardEl.hidden = false; tip.hidden = true; renderBoard(); }
+function closeBoard() { boardEl.hidden = true; }
+function toggleCard(el) {
+  const key = el.dataset.key;
+  if (!openCards.delete(key)) openCards.add(key);
+  renderBoard();
+  boardEl.querySelector(`article[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+}
+boardOpen.addEventListener("click", openBoard);
+document.getElementById("board-close").addEventListener("click", closeBoard);
+boardEl.addEventListener("click", (e) => {
+  if (e.target.closest("a, .more")) return; // follow the link, or select the text
+  if (e.target.closest("#loose")) { showLoose = !showLoose; renderBoard(); return; }
+  const rig = e.target.closest("button[data-rig]")?.dataset.rig;
+  if (rig) { if (!allDone.delete(rig)) allDone.add(rig); renderBoard(); return; }
+  const card = e.target.closest("article"); if (card) toggleCard(card);
+});
+boardEl.addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches("article")) { e.preventDefault(); toggleCard(e.target); }
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && pane.hidden) closeBoard(); });
 
 // ------------------------------------------------------------- seat screen
 
@@ -866,8 +980,9 @@ function connect() {
   const es = new EventSource("api/stream");
   es.onmessage = (m) => {
     const ev = JSON.parse(m.data);
-    if (ev.kind === "hello") { history = ev.history ?? []; inputToken = ev.token ?? null; applyState(ev.state); if (paneSeat) showInput(); }
+    if (ev.kind === "hello") { history = ev.history ?? []; inputToken = ev.token ?? null; board = ev.board ?? null; applyState(ev.state); renderBoard(); if (paneSeat) showInput(); }
     else if (ev.kind === "state") applyState(ev.state);
+    else if (ev.kind === "board") { board = ev.board; renderBoard(); }
     else if (ev.kind === "activity") applyActivity(ev);
     else if (ev.kind === "talk") {
       history.push(ev); if (history.length > 60) history.shift();
