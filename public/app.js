@@ -674,6 +674,8 @@ const DECLARED = { ready: "reported ready", changed: "changed since reported rea
 const prLine = (p) => `<li>${link(p.url, `${p.repo}#${p.number}`)} <span>${esc([p.state === "open" ? (p.draft ? "draft" : "open") : p.state,
   p.state === "open" && p.checks ? `CI ${p.checks}` : null, p.conflict ? "merge conflict" : null, DECLARED[p.declared]].filter(Boolean).join(" · "))}</span></li>`;
 
+const mergedAt = (c) => Math.max(0, ...c.prs.map((p) => Date.parse(p.mergedAt) || 0));
+
 function cardHtml(c) {
   const why = c.blockers[0] ? ["blocked", `Blocked: ${c.blockers[0].text}`]
     : c.stage !== "ready" && c.waits[0] ? ["you", `${c.stage === "done" ? "Left for you" : "Waiting on you"}: ${c.waits[0].text}`] : null;
@@ -686,7 +688,7 @@ function cardHtml(c) {
     ${[...c.blockers.map((b) => ["Blocked", b]), ...c.waits.map((b) => ["You", b])].map(([k, b]) => `<p><b>${k}:</b> ${esc(b.text)}${b.since ? ` <i>(${esc(b.from)}, ${ago(Date.parse(b.since))} ago)</i>` : ""}</p>`).join("")}
     ${c.latest ? `<p><b>Latest:</b> ${esc(c.latest.from)} → ${esc(c.latest.to)}, ${ago(Date.parse(c.latest.at))} ago: ${esc(c.latest.summary)}</p>` : ""}</div>`;
   return `<article class="${pinOf(c)}${open ? " open" : ""}" data-key="${esc(c.key)}" tabindex="0" aria-expanded="${open}">
-    <div class="top"><b>${link(c.url, [c.key, ...c.also].join(", "))}</b><span>${c.quiet ? "quiet · " : ""}${c.lastAt ? ago(Date.parse(c.lastAt)) : ""}</span></div>
+    <div class="top"><b>${link(c.url, [c.key, ...c.also].join(", "))}</b><span>${c.quiet ? "quiet · " : ""}${c.stage === "done" ? `merged ${ago(mergedAt(c))} ago` : c.lastAt ? ago(Date.parse(c.lastAt)) : ""}</span></div>
     <div class="title">${esc(c.title ?? "")}</div>
     ${note ? `<div class="note">${esc(note)}</div>` : ""}${why ? `<div class="why ${why[0]}">${esc(why[1])}</div>` : ""}${more}</article>`;
 }
@@ -704,9 +706,10 @@ function renderBoard() {
   body.innerHTML = `<div class="grid"><div></div>${STAGES.map(([, name]) => `<h3>${name}</h3>`).join("")}
     ${teams.map((t) => `<h4 style="--team: hsl(${hash(t.rig) % 360} 45% 55%)">${esc(t.rig)}</h4>${STAGES.map(([s, name]) => {
       const cards = t.issues.filter((c) => c.stage === s);
-      if (s === "done") cards.sort((a, b) => (b.waits.length > 0) - (a.waits.length > 0)); // what's left for you first
+      if (s === "done") cards.sort((a, b) => mergedAt(b) - mergedAt(a)); // newest merge first
       const cut = s === "done" && !allDone.has(t.rig) ? cards.slice(0, DONE_SHOWN) : cards;
-      const more = s === "done" && cards.length > DONE_SHOWN ? `<button class="toggle" data-rig="${esc(t.rig)}">${allDone.has(t.rig) ? "Show fewer" : `Show ${cards.length - DONE_SHOWN} more`}</button>` : "";
+      const left = cards.slice(DONE_SHOWN).filter((c) => c.waits.length).length;
+      const more = s === "done" && cards.length > DONE_SHOWN ? `<button class="toggle" data-rig="${esc(t.rig)}">${allDone.has(t.rig) ? "Show fewer" : `Show ${cards.length - DONE_SHOWN} more${left ? `, ${left} with something left for you` : ""}`}</button>` : "";
       return `<section data-stage="${name}">${cut.map(cardHtml).join("")}${more}</section>`;
     }).join("")}`).join("")}</div>
     ${loose.length ? `<button id="loose" class="toggle">${showLoose ? "Hide" : "Show"} ${loose.length} open with no team</button>${showLoose ? `<div class="loose">${loose.map(cardHtml).join("")}</div>` : ""}` : ""}`;
