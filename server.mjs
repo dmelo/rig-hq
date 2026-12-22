@@ -25,6 +25,7 @@ import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDisputed, needsScreen, seatState } from "./seat-state.mjs";
 import { asksFrom } from "./asks.mjs";
+import { pacer } from "./pace.mjs";
 import { boardReader, CONFIG_PATH, readConfig } from "./board-source.mjs";
 
 const PORT = Number(process.env.PORT ?? 7480);
@@ -49,13 +50,37 @@ const clients = new Set();
 // ---------------------------------------------------------------- daemon poll
 
 // The daemon is shared with the rigs and can take tens of seconds to answer
-// when the host is busy; a slow answer is still better than none.
+// when the host is busy; a slow answer is still better than none. How long the
+// answers take sets how often everything below asks again (pace.mjs).
 const READ_TIMEOUT_MS = 30000;
+const pace = pacer();
 const isTimeout = (e) => e?.name === "TimeoutError" || e?.name === "AbortError";
 async function getJson(path, timeout = READ_TIMEOUT_MS) {
-  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(timeout) });
+  const began = Date.now();
+  let res, body;
+  try {
+    res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(timeout) });
+    if (res.ok) body = await res.json();
+  } catch (e) { pace.saw(Infinity); throw e; }
+  // A read that was given longer is a big one: slow on any day.
+  if (timeout <= READ_TIMEOUT_MS) pace.saw(Date.now() - began);
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
-  return res.json();
+  return body;
+}
+
+// Runs `read` again and again while a page is open, waiting `base` ms after each
+// run, or up to `max` while the daemon is slow. Looked at every second, so a wait
+// set while it was slow ends early when it gets quick; half a second early counts,
+// or each wait would come out a second long.
+const timed = [];
+const every = (base, max, read) => timed.push({ base, max, read, ended: Date.now(), busy: false });
+function tick() {
+  if (!watching()) return;
+  for (const t of timed) if (!t.busy && Date.now() - t.ended >= pace.gap(t.base, t.max) - 500) {
+    t.busy = true;
+    Promise.resolve(t.read()).finally(() => { t.busy = false; t.ended = Date.now(); });
+  }
+  schedule();
 }
 
 // Working, idle or "needs you": see seat-state.mjs. A flagged seat whose
@@ -90,22 +115,27 @@ const ready = new Promise((r) => (markReady = r)); // settles after the first re
 // RIG_MIN_MS, and every event in between is covered by that one read.
 //   - rig.* events (created, deleted, archived…) and events naming a seat we
 //     don't know yet ask for a full read (/api/ps plus every rig);
-//   - a full read also runs every FULL_MS while a page is open, in case an
-//     event was missed or a change emitted none;
+//   - a full read also runs every FULL_MS while a page is open (less often when
+//     the daemon is slow), in case an event was missed or a change emitted none;
 //   - nothing is read while no page is open: the state is refreshed when one
 //     connects. The daemon is shared with the rigs themselves, and a polling
 //     viewer nobody looks at competes with them for it.
 // One read at a time, so an older read finishing last can't overwrite a newer one.
-const RIG_MIN_MS = 5000, FULL_MS = 60000;
+const RIG_MIN_MS = 5000, RIG_SLOW_MS = 40000, FULL_MS = 60000, FULL_SLOW_MS = 240000;
 const watching = () => clients.size > 0;
 const dirty = new Set(); // rig ids to read again
 const lastRigRead = new Map(); // rig id -> when it was last read
-let fullDue = true, lastFull = 0, reading = false, readTimer = null;
+let fullDue = true, lastFull = 0, reading = false, readTimer = null, timerAt = 0;
+// A pass over the rigs that took long is followed by a rest as long as itself (at
+// most RIG_SLOW_MS), or with several busy rigs one pass would follow another.
+const LONG_PASS_MS = 3000;
+let restUntil = 0, skipRest = false; // skipRest: a page connected during the pass
 // A failed read (usually the daemon timing out under load) doubles the gap
 // before the next one, up to FULL_MS, so a struggling daemon gets less traffic.
 let gapMs = RIG_MIN_MS;
 const readOk = () => { gapMs = RIG_MIN_MS; };
 const readFailed = () => { gapMs = Math.min(FULL_MS, gapMs * 2); };
+const rigGap = () => Math.max(gapMs, pace.gap(RIG_MIN_MS, RIG_SLOW_MS));
 
 const rigOf = (session) => state.rigs.find((r) => r.seats.some((s) => s.session === session))?.id ?? null;
 
@@ -121,31 +151,38 @@ function markFull() { fullDue = true; schedule(); }
 
 function nextReadIn(now) {
   let wait = Infinity;
-  if (fullDue) wait = Math.max(0, lastFull + gapMs - now);
-  for (const id of dirty) wait = Math.min(wait, Math.max(0, (lastRigRead.get(id) ?? 0) + gapMs - now));
-  return wait;
+  const gap = rigGap();
+  if (fullDue) wait = Math.max(0, lastFull + gap - now);
+  for (const id of dirty) wait = Math.min(wait, Math.max(0, (lastRigRead.get(id) ?? 0) + gap - now));
+  return Math.max(wait, restUntil - now);
 }
 
 function schedule() {
-  if (readTimer || reading || !watching()) return;
-  const wait = nextReadIn(Date.now());
-  if (wait === Infinity) return;
-  readTimer = setTimeout(() => { readTimer = null; pump(); }, wait);
+  if (reading || !watching()) return;
+  const now = Date.now(), wait = nextReadIn(now);
+  if (wait === Infinity || (readTimer && timerAt <= now + wait)) return;
+  clearTimeout(readTimer); // something is due before what it was set for
+  timerAt = now + wait;
+  readTimer = setTimeout(() => { readTimer = null; if (watching()) pump(); }, wait);
 }
 
 async function pump() {
   if (reading) return;
   reading = true;
+  const began = Date.now();
   try {
-    const now = Date.now();
-    if (fullDue && now - lastFull >= gapMs) await readAll();
+    const now = began, gap = rigGap();
+    if (fullDue && now - lastFull >= gap) await readAll();
     else {
-      const due = [...dirty].filter((id) => now - (lastRigRead.get(id) ?? 0) >= gapMs);
+      const due = [...dirty].filter((id) => now - (lastRigRead.get(id) ?? 0) >= gap);
       for (const id of due) { dirty.delete(id); await readRig(id); }
       if (due.length) broadcast({ kind: "state", state });
     }
   } finally {
     reading = false;
+    const took = Date.now() - began;
+    if (took >= LONG_PASS_MS && !skipRest) restUntil = Date.now() + Math.min(took, RIG_SLOW_MS);
+    skipRest = false;
     schedule();
   }
 }
@@ -195,7 +232,6 @@ async function readAll() {
     const rigs = [];
     let failed = null;
     for (const r of ps.filter((r) => !r.isArchived)) {
-      lastRigRead.set(r.rigId, Date.now());
       dirty.delete(r.rigId);
       const prev = state.rigs.find((x) => x.id === r.rigId);
       try {
@@ -205,6 +241,7 @@ async function readAll() {
         dirty.add(r.rigId); // read it again after the backoff gap
         rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: prev?.seats ?? [], staleSince: prev?.staleSince ?? new Date().toISOString() });
       }
+      lastRigRead.set(r.rigId, Date.now());
     }
     Object.assign(state, { rigs, updatedAt: new Date().toISOString(), daemonOk: true, error: null, slow: failed ? new Date().toISOString() : null });
     if (failed) readFailedWith(failed); else readOk();
@@ -212,12 +249,12 @@ async function readAll() {
     readFailedWith(e);
     fullDue = true; // try again after the backoff gap
   }
+  lastFull = Date.now();
   markReady();
   broadcast({ kind: "state", state });
 }
 
 async function readRig(id) {
-  lastRigRead.set(id, Date.now());
   const rig = state.rigs.find((r) => r.id === id);
   try {
     const seats = await seatsOf(await getJson(`/api/rigs/${id}/nodes`));
@@ -230,6 +267,7 @@ async function readRig(id) {
     readFailedWith(e);
     dirty.add(id); // read it again after the backoff gap
   }
+  lastRigRead.set(id, Date.now());
 }
 
 // ---------------------------------------------------------------------- asks
@@ -237,7 +275,7 @@ async function readRig(id) {
 // Questions seats filed for a person (asks.mjs), read every ASKS_MS while a
 // page is open. A failed read keeps the last list: the seats' own reads
 // already report a slow or missing daemon.
-const ASKS_MS = 15000;
+const ASKS_MS = 15000, ASKS_SLOW_MS = 60000;
 let asksBusy = false;
 async function readAsks() {
   if (asksBusy) return;
@@ -256,7 +294,7 @@ async function readAsks() {
 // Which issues each team has in flight (rules in board.mjs, reads in
 // board-source.mjs), read every BOARD_MS while a page is open. The config is
 // read each time, so an edit shows up without a restart.
-const BOARD_MS = 120000, BOARD_RETRY_MS = 15000, BOARD_RETRIES = 3;
+const BOARD_MS = 120000, BOARD_SLOW_MS = 300000, BOARD_RETRY_MS = 15000, BOARD_RETRY_SLOW_MS = 60000, BOARD_RETRIES = 3;
 let board = null; // null: no config, no board
 let boardBusy = false, boardAt = 0, boardRetry = null, boardRetries = 0;
 const readBoard = boardReader({
@@ -274,7 +312,7 @@ async function refreshBoard() {
     // GitHub is still working out conflicts: ask again soon, a few times.
     boardRetries = board?.unsure ? boardRetries + 1 : 0;
     clearTimeout(boardRetry);
-    if (boardRetries > 0 && boardRetries <= BOARD_RETRIES) boardRetry = setTimeout(() => { if (watching()) refreshBoard(); }, BOARD_RETRY_MS);
+    if (boardRetries > 0 && boardRetries <= BOARD_RETRIES) boardRetry = setTimeout(() => { if (watching()) refreshBoard(); }, pace.gap(BOARD_RETRY_MS, BOARD_RETRY_SLOW_MS));
   } catch (e) {
     board = { teams: board?.teams ?? [], updatedAt: board?.updatedAt ?? null, stale: [], error: `${CONFIG_PATH}: ${String(e.message ?? e)}` };
   } finally { boardBusy = false; }
@@ -285,10 +323,12 @@ async function refreshBoard() {
 
 // `rig send` messages aren't in the event stream, but a send with a known
 // sender session is recorded in that sender's outbox (OpenRig 0.6.5). Read the
-// outboxes of seats that showed activity in the last ACTIVE_MS (a seat that
-// sends is a seat that is working), every OUTBOX_MS while a page is open, and
+// outboxes of seats that showed activity in the last ACTIVE_MS, or since theirs was
+// last read (a seat that sends is a seat that is working), every OUTBOX_MS while a page is open, and
 // every seat's once when a page connects; turn new entries into conversations.
-const OUTBOX_MS = 5000, ACTIVE_MS = 60000;
+const OUTBOX_MS = 5000, OUTBOX_SLOW_MS = 30000, ACTIVE_MS = 60000;
+const OUTBOX_ROWS = 5, OUTBOX_SLOW_ROWS = 40; // the newest ones; more when rounds are further apart
+const outboxRead = new Map(); // session -> when its last answered read began
 const activeAt = new Map(); // session -> last event naming it
 function touch(sessions) {
   const now = Date.now();
@@ -307,14 +347,15 @@ async function pollOutboxes({ all = false } = {}) {
   try { await readOutboxes(all); } finally { outboxBusy = false; }
 }
 async function readOutboxes(all) {
-  const now = Date.now();
+  const now = Date.now(), rows = pace.gap(OUTBOX_ROWS, OUTBOX_SLOW_ROWS);
   const sessions = state.rigs.flatMap((r) => r.seats.map((s) => s.session))
-    .filter((s) => all || now - (activeAt.get(s) ?? 0) < ACTIVE_MS);
+    .filter((s) => all || now - (activeAt.get(s) ?? 0) < ACTIVE_MS || (activeAt.get(s) ?? 0) > (outboxRead.get(s) ?? 0));
   const fresh = [];
   await Promise.all(sessions.map(async (session) => {
     try {
-      const rows = await getJson(`/api/queue/outbox/list?senderSession=${encodeURIComponent(session)}&limit=5`);
-      for (const row of rows) {
+      const sent = await getJson(`/api/queue/outbox/list?senderSession=${encodeURIComponent(session)}&limit=${rows}`);
+      outboxRead.set(session, now);
+      for (const row of sent) {
         if (!row.outboxId || seenOutbox.has(row.outboxId)) continue;
         seenOutbox.add(row.outboxId);
         const at = Date.parse(row.tsDispatched) || Date.now();
@@ -595,10 +636,14 @@ const server = http.createServer(async (req, res) => {
     clients.add(res);
     req.on("close", () => clients.delete(res));
     if (first && !DEMO) { // nothing was read while nobody watched: catch up
-      if (Date.now() - lastFull >= RIG_MIN_MS) fullDue = true;
+      if (Date.now() - lastFull >= RIG_MIN_MS) { fullDue = true; lastFull = restUntil = 0; skipRest = reading; }
       schedule();
+      readAsks();
       pollOutboxes({ all: true });
-      if (Date.now() - boardAt >= BOARD_MS) ready.then(refreshBoard);
+      const boardDue = Date.now() - boardAt >= BOARD_MS;
+      if (boardDue) ready.then(refreshBoard);
+      // That was a round of everything: the timers, late by now, start over.
+      for (const t of timed) if (t.read !== refreshBoard || boardDue) t.ended = Date.now();
     }
     return;
   }
@@ -641,9 +686,10 @@ if (DEMO) {
 } else {
   // One read at start, watched or not, so seat screens and input know the seats.
   pump().then(() => pollOutboxes({ all: true })).then(readAsks).then(refreshBoard);
-  setInterval(() => { if (watching()) markFull(); }, FULL_MS);
-  setInterval(() => { if (watching()) readAsks(); }, ASKS_MS);
-  setInterval(() => { if (watching()) refreshBoard(); }, BOARD_MS);
-  setInterval(() => { if (watching()) pollOutboxes(); }, OUTBOX_MS);
+  every(FULL_MS, FULL_SLOW_MS, markFull);
+  every(ASKS_MS, ASKS_SLOW_MS, readAsks);
+  every(BOARD_MS, BOARD_SLOW_MS, refreshBoard);
+  every(OUTBOX_MS, OUTBOX_SLOW_MS, pollOutboxes);
+  setInterval(tick, 1000);
   follow();
 }
