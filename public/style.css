@@ -29,7 +29,7 @@ h2 b { color: var(--need); }
 #status { color: var(--muted); margin: 2px 0 0; font-size: 12px; }
 #legend { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 10px; color: var(--muted); font-size: 12px; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
-.dot.run { background: var(--run); } .dot.idle { background: var(--idle); } .dot.need { background: var(--need); }
+.dot.run { background: var(--run); } .dot.idle { background: var(--idle); } .dot.need { background: var(--need); } .dot.flag { background: #f2a93b; border-radius: 0; }
 .env.note { background: #d6e6ff; border-color: #8fb0e0; }
 .env { display: inline-block; width: 11px; height: 8px; background: #f4efe2; border: 1px solid #a99; margin-right: 5px; vertical-align: -1px; }
 ul { list-style: none; margin: 0; padding: 0; }
@@ -39,6 +39,11 @@ li .who { font-weight: 600; }
 li .when { color: var(--muted); font-size: 11px; float: right; }
 li .what { color: var(--muted); display: block; margin-top: 2px; overflow-wrap: anywhere; }
 #needs li .who { color: var(--need); }
+#asks li .who { color: var(--accent); }
+#asks li .body { display: none; margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; }
+#asks li.open .body { display: block; }
+#asks li .body code { display: block; margin-top: 6px; color: var(--muted); font-size: 11px; }
+#asks:empty::after { content: "No open questions."; color: var(--muted); }
 #needs:empty::after { content: "Nobody. Enjoy the quiet."; color: var(--muted); }
 #log:empty::after { content: "No queue traffic in the last few hours."; color: var(--muted); }
 #tip { position: absolute; pointer-events: none; background: var(--panel); border: 1px solid var(--line); padding: 8px 10px; max-width: 320px; font-size: 12px; box-shadow: 0 4px 16px #0006; z-index: 2; }

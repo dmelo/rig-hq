@@ -22,6 +22,8 @@ import { hostname, networkInterfaces } from "node:os";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
+import { needsScreen, seatState } from "./seat-state.mjs";
+import { asksFrom } from "./asks.mjs";
 
 const PORT = Number(process.env.PORT ?? 7480);
 const HOST = process.env.HOST ?? "127.0.0.1";
@@ -36,7 +38,7 @@ const REPLAY = 200; // events replayed on the first connect to the daemon's stre
 const HISTORY = 60; // conversations kept for pages that open later
 const HISTORY_WINDOW_MS = 6 * 3600 * 1000; // replayed conversations younger than this are kept
 
-const state = { rigs: [], updatedAt: null, daemonOk: false, error: null, boss: BOSS, demo: DEMO, screens: SCREENS && !DEMO, input: INPUT && SCREENS && !DEMO };
+const state = { rigs: [], asks: [], updatedAt: null, daemonOk: false, error: null, slow: null, boss: BOSS, demo: DEMO, screens: SCREENS && !DEMO, input: INPUT && SCREENS && !DEMO };
 const history = []; // recent conversation events, oldest first
 const seenOutbox = new Set(); // outboxIds already turned into conversations
 let lastEventId = null; // last SSE id from the daemon, sent back as Last-Event-ID on reconnect
@@ -44,46 +46,35 @@ const clients = new Set();
 
 // ---------------------------------------------------------------- daemon poll
 
+// The daemon is shared with the rigs and can take tens of seconds to answer
+// when the host is busy; a slow answer is still better than none.
+const READ_TIMEOUT_MS = 30000;
+const isTimeout = (e) => e?.name === "TimeoutError" || e?.name === "AbortError";
 async function getJson(path) {
-  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(8000) });
+  const res = await fetch(DAEMON + path, { signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
   return res.json();
 }
 
-// Working vs idle comes from the daemon's reconciled activity
-// (activityState.display), what `rig ps` and the TUI render.
-//
-// "Needs you" mirrors the daemon's own attention rule (seatNeedsAttention in
-// OpenRig 0.6.5's ps-projection), so the line at the boss's door matches
-// `rig ps`'s attention count:
-//   - a positive needsInput count from the reconciled state;
-//   - otherwise, the raw hook state (agentActivity), unless the seat's runtime
-//     has a trusted needs-input source that already says "no". Claude seats do
-//     (so an Esc-interrupted prompt doesn't stick); Codex seats don't yet (their
-//     hooks are on trial), and the daemon then counts a live PermissionRequest.
-//     The seat list doesn't expose that trust, so it's mirrored by runtime;
-//   - or the seat is held, errored, failed to start or flagged for attention.
-const DISPLAY = { working: "running", idle: "idle", "needs-input": "needs_input", unknown: "idle" };
-const TRUSTED_NEEDS_INPUT = new Set(["claude-code"]);
-function seatState(node) {
-  const as = node.activityState ?? {};
-  const raw = node.agentActivity ?? {};
-  let state = DISPLAY[as.display] ?? "idle";
-  let reason = as.needsInput?.reason ?? null;
-  const count = as.needsInput?.count ?? 0;
-  const rawNeeds = raw.state === "needs_input" && !raw.stale;
-  if (count > 0) state = "needs_input";
-  // With no reconciled state at all (a seat outside the daemon's tracking), the
-  // daemon has no trusted "no" either, and falls back to the raw hook for every runtime.
-  const trustedNo = node.activityState != null && TRUSTED_NEEDS_INPUT.has(node.runtime);
-  if (count === 0 && rawNeeds && !trustedNo) { state = "needs_input"; reason = raw.reason ?? "prompt"; }
-  const flag = node.lifecycleState === "attention_required" || node.startupStatus === "attention_required" ? "attention required"
-    : node.startupStatus === "failed" ? "startup failed"
-    : node.heldReason ? `held: ${node.heldReason}`
-    : node.latestError ? `error: ${String(node.latestError).slice(0, 80)}`
-    : null;
-  if (flag) { state = "needs_input"; reason = reason ?? flag; }
-  return { state, reason };
+// Working, idle or "needs you": see seat-state.mjs. A flagged seat whose
+// hooks don't vouch for it is judged from its screen, read here (plain text,
+// no colours) at most once per SCREEN_CHECK_MS per seat.
+const SCREEN_CHECK_MS = 20000;
+const screenCache = new Map(); // session -> { at, screen }
+async function screenOf(session) {
+  const hit = screenCache.get(session);
+  if (hit && Date.now() - hit.at < SCREEN_CHECK_MS) return hit.screen;
+  let screen = null;
+  try {
+    const target = `=${session}:`;
+    const [command, text] = await Promise.all([
+      tmux(["display-message", "-p", "-t", target, "#{pane_current_command}"]),
+      tmux(["capture-pane", "-p", "-t", target, "-S", "-40"]),
+    ]);
+    screen = { command: command.trim(), text };
+  } catch { /* no pane: the seat stays "needs you" */ }
+  screenCache.set(session, { at: Date.now(), screen });
+  return screen;
 }
 
 let markReady;
@@ -156,17 +147,18 @@ async function pump() {
   }
 }
 
-function seatsOf(nodes) {
-  return nodes
-    .filter((n) => n.nodeKind === "agent")
-    .map((n) => ({
+async function seatsOf(nodes) {
+  const agents = nodes.filter((n) => n.nodeKind === "agent");
+  const screens = await Promise.all(agents.map((n) => (needsScreen(n) ? screenOf(n.canonicalSessionName) : null)));
+  return agents
+    .map((n, i) => ({
       session: n.canonicalSessionName,
       seat: n.canonicalSessionName.split("@")[0],
       logicalId: n.logicalId,
       pod: n.podNamespace,
       runtime: n.runtime,
       lifecycle: n.lifecycleState,
-      ...seatState(n),
+      ...seatState(n, screens[i]),
       pending: n.pendingWorkCount ?? 0,
       inProgress: n.inProgressWorkCount ?? 0,
       lastActivityAt: n.lastActivityAt ?? null,
@@ -175,22 +167,44 @@ function seatsOf(nodes) {
     .sort((a, b) => a.logicalId.localeCompare(b.logicalId));
 }
 
+// A read that fails keeps what was last shown. A rig whose seats couldn't be
+// read keeps its previous seats and is marked staleSince; the daemon is only
+// "unreachable" when it refuses the connection or there is nothing to show yet.
+// A timeout is "slow", not an error.
+function readFailedWith(e) {
+  const slow = isTimeout(e);
+  const nothing = state.rigs.length === 0;
+  Object.assign(state, {
+    daemonOk: slow && !nothing,
+    error: slow ? (nothing ? "the daemon is slow to answer; still trying" : null) : String(e.message ?? e),
+    slow: slow ? new Date().toISOString() : state.slow,
+  });
+  readFailed();
+}
+
 async function readAll() {
   fullDue = false;
   lastFull = Date.now();
   try {
     const ps = await getJson("/api/ps");
     const rigs = [];
+    let failed = null;
     for (const r of ps.filter((r) => !r.isArchived)) {
       lastRigRead.set(r.rigId, Date.now());
       dirty.delete(r.rigId);
-      rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: seatsOf(await getJson(`/api/rigs/${r.rigId}/nodes`)) });
+      const prev = state.rigs.find((x) => x.id === r.rigId);
+      try {
+        rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: await seatsOf(await getJson(`/api/rigs/${r.rigId}/nodes`)), staleSince: null });
+      } catch (e) {
+        failed = e;
+        dirty.add(r.rigId); // read it again after the backoff gap
+        rigs.push({ id: r.rigId, name: r.name, status: r.status, seats: prev?.seats ?? [], staleSince: prev?.staleSince ?? new Date().toISOString() });
+      }
     }
-    Object.assign(state, { rigs, updatedAt: new Date().toISOString(), daemonOk: true, error: null });
-    readOk();
+    Object.assign(state, { rigs, updatedAt: new Date().toISOString(), daemonOk: true, error: null, slow: failed ? new Date().toISOString() : null });
+    if (failed) readFailedWith(failed); else readOk();
   } catch (e) {
-    Object.assign(state, { daemonOk: false, error: String(e.message ?? e) });
-    readFailed();
+    readFailedWith(e);
     fullDue = true; // try again after the backoff gap
   }
   markReady();
@@ -199,17 +213,37 @@ async function readAll() {
 
 async function readRig(id) {
   lastRigRead.set(id, Date.now());
+  const rig = state.rigs.find((r) => r.id === id);
   try {
-    const seats = seatsOf(await getJson(`/api/rigs/${id}/nodes`));
-    const rig = state.rigs.find((r) => r.id === id);
-    if (rig) rig.seats = seats;
-    Object.assign(state, { updatedAt: new Date().toISOString(), daemonOk: true, error: null });
+    const seats = await seatsOf(await getJson(`/api/rigs/${id}/nodes`));
+    if (rig) Object.assign(rig, { seats, staleSince: null });
+    Object.assign(state, { updatedAt: new Date().toISOString(), daemonOk: true, error: null,
+      slow: state.rigs.some((r) => r.staleSince) ? state.slow : null });
     readOk();
   } catch (e) {
-    Object.assign(state, { daemonOk: false, error: String(e.message ?? e) });
-    readFailed();
+    if (rig && !rig.staleSince) rig.staleSince = new Date().toISOString();
+    readFailedWith(e);
     dirty.add(id); // read it again after the backoff gap
   }
+}
+
+// ---------------------------------------------------------------------- asks
+
+// Questions seats filed for a person (asks.mjs), read every ASKS_MS while a
+// page is open. A failed read keeps the last list: the seats' own reads
+// already report a slow or missing daemon.
+const ASKS_MS = 15000;
+let asksBusy = false;
+async function readAsks() {
+  if (asksBusy) return;
+  asksBusy = true;
+  try {
+    const asks = asksFrom(await getJson("/api/queue/list?attention=1"));
+    if (JSON.stringify(asks) !== JSON.stringify(state.asks)) {
+      state.asks = asks;
+      broadcast({ kind: "state", state });
+    }
+  } catch { /* keep the last list */ } finally { asksBusy = false; }
 }
 
 // ----------------------------------------------------------------- rig send
@@ -570,8 +604,9 @@ if (DEMO) {
   markReady();
 } else {
   // One read at start, watched or not, so seat screens and input know the seats.
-  pump().then(() => pollOutboxes({ all: true }));
+  pump().then(() => pollOutboxes({ all: true })).then(readAsks);
   setInterval(() => { if (watching()) markFull(); }, FULL_MS);
+  setInterval(() => { if (watching()) readAsks(); }, ASKS_MS);
   setInterval(() => { if (watching()) pollOutboxes(); }, OUTBOX_MS);
   follow();
 }
