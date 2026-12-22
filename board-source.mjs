@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { checksOf, deriveBoard, missingItems, prPattern, unclearChecks } from "./board.mjs";
+import { checksOf, deriveBoard, LONG_LIVED, missingItems, prPattern, unclearChecks } from "./board.mjs";
 
 export const CONFIG_PATH = process.env.RIG_HQ_BOARD
   || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "rig-hq", "board.json");
@@ -62,13 +62,14 @@ export function parseConfig(raw) {
 
 // Checks and mergeability are costly for GitHub to answer, and only matter
 // while a PR is open.
-const PAST_FIELDS = "number,url,title,headRefName,headRefOid,state,isDraft,updatedAt,mergedAt,baseRefName";
+const PAST_FIELDS = "number,url,title,headRefName,headRefOid,state,isDraft,updatedAt,mergedAt,baseRefName,isCrossRepository";
 const OPEN_FIELDS = `${PAST_FIELDS},mergeable,statusCheckRollup`;
 const named = (repo, repos) => repos.find((r) => r.toLowerCase() === repo?.toLowerCase());
 const toPr = (repo) => (p) => ({
   repo, number: p.number, url: p.url, title: p.title, branch: p.headRefName, base: p.baseRefName, head: p.headRefOid,
   state: p.state.toLowerCase(), draft: p.isDraft, checks: p.checks !== undefined ? p.checks : checksOf(p.statusCheckRollup),
   conflict: { CONFLICTING: true, MERGEABLE: false }[p.mergeable] ?? null, updatedAt: p.updatedAt, mergedAt: p.mergedAt,
+  fork: p.isCrossRepository === true,
 });
 // A list gives at most 100 checks per PR, and doesn't say which event started
 // each. Where that matters, `gh pr checks` has them all, the newest run of each.
@@ -91,7 +92,7 @@ const ghPrs = async (repo, args) => {
 };
 
 // Merged PRs whose title names one of these keys, however old: { key: [PR] }.
-const FOUND = "number url title headRefName headRefOid state isDraft updatedAt mergedAt repository{nameWithOwner}";
+const FOUND = "number url title headRefName headRefOid state isDraft updatedAt mergedAt baseRefName isCrossRepository repository{nameWithOwner}";
 async function mergedFor(keys, repos) {
   const where = repos.map((r) => `repo:${r}`).join(" ");
   const parts = keys.map((k, i) => `k${i}:search(type:ISSUE,first:10,query:${JSON.stringify(`${where} is:pr is:merged in:title "${k}"`)}){nodes{... on PullRequest{${FOUND}}}}`);
@@ -196,7 +197,7 @@ export function boardReader({ getJson, folders, boss }) {
 
     // A parked branch can be older than the newest PAST_LIMIT pull requests. Ask
     // for its own, or an issue merged long ago would look like one being built.
-    const missing = teams.flatMap((t) => branches[t.rig].filter((b) => (t.prs ? !/^(?:main|master)$/.test(b.branch) : new RegExp(t.issues, "i").test(b.branch))))
+    const missing = teams.flatMap((t) => branches[t.rig].filter((b) => (t.prs ? !LONG_LIVED.test(b.branch) : new RegExp(t.issues, "i").test(b.branch))))
       .filter((b) => !prs.some((p) => p.repo === b.repo && p.branch === b.branch));
     const extra = new Map();
     await Promise.all(missing.map(async ({ repo, branch }) => {
