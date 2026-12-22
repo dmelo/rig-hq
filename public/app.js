@@ -428,9 +428,14 @@ function drawRig(r, now, here) {
   const unverified = r.rig.seats.filter((s) => s.unverified).length;
   const mine = teamOf(r.rig.name), going = mine ? active(mine) : [];
   const nReady = going.filter((c) => c.stage === "ready").length, nBlocked = going.filter((c) => c.blockers.length).length;
-  const work = mine ? ` · ${going.length} issue${going.length === 1 ? "" : "s"}${nReady ? `, ${nReady} ready` : ""}${nBlocked ? `, ${nBlocked} blocked` : ""}` : "";
-  drawRoomShell(r, `hsl(${h} 16% 42%)`, `hsl(${h} 16% 38%)`, `hsl(${h} 18% 74%)`, r.rig.name,
-    `${working}/${r.rig.seats.length} working${work}${unverified ? ` · ${unverified} unverified` : ""}${r.rig.staleSince ? ` · as of ${new Date(r.rig.staleSince).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}`);
+  const count = `${working}/${r.rig.seats.length} working`;
+  const issues = mine ? ` · ${going.length} issue${going.length === 1 ? "" : "s"}` : "";
+  const detail = `${nReady ? `, ${nReady} ready` : ""}${nBlocked ? `, ${nBlocked} blocked` : ""}`;
+  const extra = `${unverified ? ` · ${unverified} unverified` : ""}${r.rig.staleSince ? ` · as of ${new Date(r.rig.staleSince).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}`;
+  // The fullest line that fits the room, clear of its door.
+  const fits = (text) => { ctx.font = "3px ui-monospace, monospace"; return ctx.measureText(text).width + 6 <= r.w - 20; };
+  const sub = [count + issues + detail + extra, count + issues + detail, count + issues, count].find(fits) ?? count;
+  drawRoomShell(r, `hsl(${h} 16% 42%)`, `hsl(${h} 16% 38%)`, `hsl(${h} 18% 74%)`, r.rig.name, sub);
   plant(r.x + r.w - 8, r.iy + 12);
   r.rig.seats.forEach((s, i) => {
     const c = chars.get(s.session); if (!c) return;
@@ -643,15 +648,16 @@ const prLine = (p) => `<li>${link(p.url, `${p.repo}#${p.number}`)} <span>${esc([
 const mergedAt = (c) => Math.max(0, ...c.prs.map((p) => Date.parse(p.mergedAt) || 0));
 
 function cardHtml(c) {
+  const wait = c.stage === "ready" ? c.waits.find((w) => w.sinceReady) : c.waits[0]; // a ready card's own wait is for the merge
   const why = c.blockers[0] ? ["blocked", `Blocked: ${c.blockers[0].text}`]
-    : c.stage !== "ready" && c.waits[0] ? ["you", `${c.stage === "done" ? "Left for you" : "Waiting on you"}: ${c.waits[0].text}`] : null;
+    : wait ? ["you", `${c.stage === "done" ? "Left for you" : "Waiting on you"}: ${wait.text}`] : null;
   const note = c.stage === "review" ? (c.ready.count && c.ready.count === c.ready.of ? "reported ready" : c.prs.some((p) => p.declared === "changed") ? "changed since reported ready"
     : c.ready.of > 1 ? `${c.ready.count} of ${c.ready.of} PRs ready` : "") : "";
   // Only worth a line when Jira and GitHub disagree; the open card always has it.
   const clash = !c.jira ? "" : c.stage === "done" ? (c.jira.done ? "" : `Merged, but Jira says ${c.jira.status}`) : c.jira.done ? `Jira says ${c.jira.status}, but a PR is open` : "";
   const open = openCards.has(c.key);
   const more = !open ? "" : `<div class="more">
-    ${c.prs.length ? `<ul>${c.prs.map(prLine).join("")}</ul>` : "<p>No pull request yet.</p>"}
+    ${c.prs.length ? `<ul>${c.prs.map(prLine).join("")}</ul>` : "<p>No pull request found.</p>"}
     ${c.jira ? `<p><b>Jira:</b> ${esc(c.jira.status)}</p>` : ""}
     ${c.branches.length ? `<p>${c.branches.map((b) => `${esc(b.seat)} has ${esc(b.branch)} checked out in ${esc(b.repo)}`).join("<br>")}</p>` : ""}
     ${[...c.blockers.map((b) => ["Blocked", b]), ...c.waits.map((b) => ["You", b])].map(([k, b]) => `<p><b>${k}:</b> ${esc(b.text)}${b.since ? ` <i>(${esc(b.from)}, ${ago(Date.parse(b.since))} ago)</i>` : ""}</p>`).join("")}

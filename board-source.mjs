@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { checksOf, deriveBoard } from "./board.mjs";
+import { checksOf, deriveBoard, missingItems } from "./board.mjs";
 
 export const CONFIG_PATH = process.env.RIG_HQ_BOARD
   || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "rig-hq", "board.json");
@@ -79,7 +79,13 @@ async function checkout(cwd) {
       run("git", ["-C", cwd, "remote", "get-url", "origin"], 5000),
     ]);
     const repo = /[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\s*$/.exec(url)?.[1];
-    return branch.trim() && repo ? { branch: branch.trim(), head: head.trim(), repo } : null;
+    if (!branch.trim() || !repo) return null;
+    const [committedAt, unmerged] = await Promise.all([
+      run("git", ["-C", cwd, "log", "-1", "--format=%cI"], 5000).then((s) => s.trim()),
+      // Commits that are on no main branch; null when there is none to compare with.
+      run("git", ["-C", cwd, "rev-list", "--count", "HEAD", "--not", "origin/HEAD"], 5000).then((n) => Number(n) > 0, () => null),
+    ]);
+    return { branch: branch.trim(), head: head.trim(), repo, committedAt, unmerged };
   } catch { return null; }
 }
 
@@ -132,7 +138,9 @@ export function boardReader({ getJson, folders, boss }) {
       extra.set(id, found);
     }));
 
-    const known = { teams, queue, branches, prs: [...prs, ...[...extra.values()].flat()], boss };
+    const others = (await Promise.all(missingItems(queue).slice(0, 20).map((id) =>
+      getJson(`/api/queue/${encodeURIComponent(id)}`).catch(() => null)))).filter((i) => i?.qitemId);
+    const known = { teams, queue, others, branches, prs: [...prs, ...[...extra.values()].flat()], boss };
     let result = deriveBoard(known);
     // Ask Jira only about the issues that would be on the board.
     const inJira = teams.filter((t) => t.jira).map((t) => new RegExp(`^(?:${t.issues})$`));
