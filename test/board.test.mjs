@@ -814,3 +814,18 @@ test("a message without a title or a text doesn't break the board", () => {
   const own = { ...item(null, { body: "web#7 needs Sam." }) };
   assert.doesNotThrow(() => prBoard({ queue: { red: [own, item("web#7 BOTH READY (abc1234)")] }, prs: [webPr()], branches: { red: [{ seat: "dev-web", repo: "acme/my-web", branch: "b7", committedAt: hoursAgo(1) }] } }));
 });
+
+test("the lead's last message is quoted beside a caveat from the same message", () => {
+  const c = prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234), stacked on #6", { tsCreated: hoursAgo(5) }),
+    item("api#3 merged: update web#7 with main, reviews again, back to me", { body: "web#6 keeps its base; I move it after Sam merges web#7.", tsCreated: hoursAgo(2) })] }, prs: [webPr(), apiPr()] }).issues.find((c) => c.key === "my-web#7");
+  assert.match(c.then, /update web#7 with main/);
+  assert.match(c.then, /after Sam merges web#7/);
+});
+
+test("a list of pull requests with only spaces between them, and a long run of spaces", () => {
+  const waits = (s) => prBoard({ queue: { red: [item(s, { state: "blocked", blockedOn: "external:sam" })] }, prs: [7, 8, 9].map((n) => webPr({ number: n, url: "w" + n, branch: "b" + n })) }).issues.filter((c) => c.waits.length).length;
+  assert.equal(waits("web PRs: #7 #8 #9 held for Sam"), 3);
+  const began = Date.now();
+  waits("web PRs: #7" + " ".repeat(16000) + "x");
+  assert.ok(Date.now() - began < 400, `${Date.now() - began} ms`);
+});

@@ -92,7 +92,7 @@ function leadingPrs(summary, repos) {
       keys.push(key(n.groups.num ?? n.groups.also ?? n.groups.bare));
     }
     // "web PRs: #7 stays, #8 can close": the rest of the list, up to another repo's.
-    if (plural) for (const o of text.slice(at).split(new RegExp(nameIn(names) + NUMBERED + "\\d", "i"))[0].matchAll(/(?<=(?:,|\band|&|\+)\s*)#(\d+)(?!\w)/g)) if (!WAITS_FOR.test(text.slice(0, at + o.index))) keys.push(key(o[1]));
+    if (plural) for (const o of text.slice(at).split(new RegExp(nameIn(names) + NUMBERED + "\\d", "i"))[0].matchAll(/(?<=(?:^|,|\band|&|\+|\d)\s{0,3})#(\d+)(?!\w)/g)) if (!WAITS_FOR.test(text.slice(0, at + o.index))) keys.push(key(o[1]));
     if (!WAITS_FOR.test(text.slice(0, m.index))) return [...new Set(keys)];
     first.lastIndex = at;
   }
@@ -337,7 +337,7 @@ const stripKey = (text, pattern) => String(text ?? "")
   .replace(new RegExp(`^[\\s\\[(]*(?:${pattern})(?:\\s*[+,&/]\\s*(?:${pattern}|\\d+))*[\\])]*[\\s:–—-]*`), "").trim();
 
 // An item filed without a summary goes by its text's first line.
-const titled = (i) => (String(i.summary ?? "").trim() ? i
+const titled = (i) => (String(i.summary ?? "").trim() ? { ...i, summary: String(i.summary).replace(/\s{2,}/g, " ") }
   : { ...i, summary: (String(i.body ?? "").split("\n").find((l) => l.trim()) ?? "").replace(/^\s*#+\s+/, "").trim().slice(0, 300) });
 
 // A branch whose PR merged, or was closed and not touched since, is only where a
@@ -541,7 +541,8 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     // of those from the week before it counts too.
     const spoken = stage !== "ready" ? [] : (spokenOf.get(key) ?? []).filter((x) => x.item !== word || x.text !== String(word.summary ?? "").trim().replace(/\s+/g, " ")).toSorted((a, b) => b.at - a.at || b.weight - a.weight);
     const since = spoken.filter((x) => x.weight && x.at >= readyAt);
-    const then = [since.toSorted((a, b) => b.weight - a.weight)[0], since.find((x) => x.weight < 3), spoken.find((x) => x.at > time(word?.tsCreated)),
+    const picked = [since.toSorted((a, b) => b.weight - a.weight)[0], since.find((x) => x.weight < 3)];
+    const then = [...picked, spoken.find((x) => x.at > time(word?.tsCreated) && !picked.includes(x)),
       spoken.find((x) => x.weight === 2 && x.at < readyAt && x.at > readyAt - 7 * DAY)].filter(Boolean);
     return {
       id: key, key: branchCards.get(key) ?? key, also, stage, url: t.prs ? all[0]?.url ?? null : t.url ? t.url.replace("{key}", () => encodeURIComponent(key.replace(/^#/, ""))) : null, jira,
