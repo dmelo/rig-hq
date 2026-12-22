@@ -64,7 +64,7 @@ const namesOf = (repos) => new Map([
   ...repos.map((r) => [short(r).toLowerCase(), r]),
 ]);
 // "web#7", "web 7", "web PR 7", "…/web/pull/7": the repo's name, then this.
-const NUMBERED = "(?:\\s*#\\s*|\\s+(?:PRs?\\s*#?\\s*)?|/pull/)";
+const NUMBERED = "(?:\\s*#\\s*|\\s+(?:PRs?:?\\s*#?\\s*)?|/pull/)";
 const nameIn = (names) => `(?<![\\w-])(?:${[...names.keys()].map(escape).join("|")})`;
 export const prPattern = (repos) => `${nameIn(namesOf(repos))}${NUMBERED}\\d+`;
 // With one repo, "#7" and "PR 7" can only be its own.
@@ -79,14 +79,17 @@ function leadingPrs(summary, repos) {
   const text = String(summary ?? "")
     .replace(/(?<=\d)\s*(?:\([^()]*\)|(?:\s(?:at\s+)?|@\s*)(?=[a-f]*\d)[0-9a-f]{7,40}\b)/g, "");
   const first = new RegExp(ref, "gi");
-  const next = new RegExp(`^\\s*(?:(?:[+,&/]|and\\b|then\\b)\\s*)+(?:${ref}|(?:#|(?<=/))(?<also>\\d+)(?!\\w))`, "i");
+  const next = new RegExp(`^\\s*(?:(?:[+,&/]|and\\b|then\\b)\\s*)+(?:${ref}|(?:#|(?<=/))(?<also>\\d+)(?!\\w)|(?<bare>\\d+)(?!\\w))`, "i");
+  const listed = /^\s*(?:$|[,.;:)]|(?:and|then)\b)/; // after a bare number that goes on a list, not "3 checks"
   for (let m; (m = first.exec(text)) && m.index <= LEAD_IN;) {
     let name = m.groups.name ?? [...names.keys()][0], at = m.index + m[0].length;
     const key = (num) => `${short(names.get(name.toLowerCase()))}#${num}`, keys = [key(m.groups.num)];
     if (/^\s*\.\.+\s*#?\d/.test(text.slice(at))) return []; // "web#7..9": about the lot
+    const plural = /PRs/i.test(m[0]);
     for (let n; (n = next.exec(text.slice(at))); at += n[0].length) {
+      if (n.groups.bare && !plural && !listed.test(text.slice(at + n[0].length))) break;
       name = n.groups.name ?? name;
-      keys.push(key(n.groups.num ?? n.groups.also));
+      keys.push(key(n.groups.num ?? n.groups.also ?? n.groups.bare));
     }
     if (!WAITS_FOR.test(text.slice(0, m.index))) return [...new Set(keys)];
     first.lastIndex = at;
@@ -359,6 +362,19 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
   const ownCard = new Map(teams.filter((t) => t.prs).flatMap((t) => prs.filter((p) => t.repos.includes(p.repo)).map((p) => [prKey(p), p])));
   const naming = new Map(); // key -> every item whose summary names the PR
   for (const t of teams.filter((t) => t.prs)) for (const i of queue[t.rig] ?? []) for (const k of namedPrs(i.summary, t.repos)) if (ownCard.has(k)) naming.set(k, [...(naming.get(k) ?? []), i]);
+  // What the lead said last of a PR in a message about others: the sentence that
+  // names it. { at, text }, by key.
+  const passing = new Map();
+  for (const t of teams.filter((t) => t.prs)) for (const i of queue[t.rig] ?? []) {
+    if (!involves(i, [`${t.lead}@${t.rig}`])) continue;
+    const about = new Set(leadingPrs(i.summary, t.repos)), at = time(i.tsCreated);
+    const say = (text, whole) => { for (const k of namedPrs(text, t.repos)) if (ownCard.has(k) && !about.has(k)) {
+      about.add(k); // the summary's word on it comes before the text's
+      if (at > (passing.get(k)?.at ?? 0)) passing.set(k, { at, text: whole.trim().replace(/\s+/g, " ").slice(0, 300) });
+    } };
+    say(i.summary, i.summary);
+    for (const s of String(i.body ?? "").replace(/\*\*/g, "").split(/\n+|(?<=[.!?])\s+/)) say(s, s);
+  }
   // A branch with no PR: two teams' "fix/login" are two cards.
   const branchKey = (t, b) => `${t.rig} ${b.branch}`, branchCards = new Map(); // key -> branch
 
@@ -499,14 +515,15 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     const blockers = [...problems.map((text) => ({ text, from: "GitHub", since: null })), ...theirs];
 
     const lastAt = Math.max(lastItem, lastMerge, ...e.branches.map((b) => time(b.committedAt)), ...open.map((p) => time(p.updatedAt)));
-    const latest = items[0];
+    const latest = items[0], word = items.filter((i) => involves(i, leads)).sort((a, b) => time(b.tsCreated) - time(a.tsCreated))[0];
     return {
       id: key, key: branchCards.get(key) ?? key, also, stage, url: t.prs ? all[0]?.url ?? null : t.url ? t.url.replace("{key}", () => encodeURIComponent(key.replace(/^#/, ""))) : null, jira,
       title: tracker[key]?.title || stripKey(shown[0]?.title, t.issues) || stripKey(latest?.summary, t.issues) || null,
       prs: shown, ready: { of: open.length, count: readyCount },
       blockers, waits: waits.map((b) => ({ ...b, sinceReady: stage === "ready" && time(b.since) > readyAt })),
       // The rules can't know every way to say "wait": a ready card shows the lead's last words.
-      said: stage === "ready" ? stripKey(items.filter((i) => involves(i, leads)).sort((a, b) => time(b.tsCreated) - time(a.tsCreated))[0]?.summary, t.issues) || null : null,
+      said: stage === "ready" ? stripKey(word?.summary, t.issues) || null : null,
+      then: stage === "ready" && passing.get(key)?.at > time(word?.tsCreated) ? passing.get(key).text : null,
       quiet: !settled && lastAt > 0 && now - lastAt > QUIET_MS,
       lastAt: lastAt ? new Date(lastAt).toISOString() : null,
       seats: [...new Set(e.branches.map((b) => b.seat))],

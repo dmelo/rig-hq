@@ -730,3 +730,22 @@ test("a team with one repo can leave its name out", () => {
   assert.deepEqual(at("PRs #7, #8 are up").sort(), [["my-web#7", "review"], ["my-web#8", "review"]]);
   assert.deepEqual(stages({ queue: { red: [item("#7 READY at abc1234")] }, prs: [webPr()] }), {}); // two repos: whose 7?
 });
+
+test("a ready card also shows what the lead said of the PR in a later message about others", () => {
+  const ready = item("web#7 BOTH READY (abc1234)", { tsCreated: hoursAgo(3), tsUpdated: hoursAgo(3) });
+  const then = (...later) => prBoard({ queue: { red: [ready, ...later] }, prs: [webPr(), apiPr({ state: "merged", mergedAt: hoursAgo(1) })] }).issues.find((c) => c.key === "my-web#7");
+  assert.equal(then().then, null);
+  assert.equal(then(item("Merged api#3; web#7 needs CI")).then, "Merged api#3; web#7 needs CI");
+  const c = then(item("Merged api#3", { body: "# Merged\n\nAll fine. The client PRs (my-web#5/#7) merge after Sam publishes that release. Then rest." }));
+  assert.deepEqual([c.stage, c.said, c.then], ["ready", "BOTH READY (abc1234)", "The client PRs (my-web#5/#7) merge after Sam publishes that release."]);
+  assert.equal(then(item("Merged api#3; web#7 is odd", { sourceSession: "dev-web@red", destinationSession: "orch-lead@red" })).then, null);
+  assert.equal(then(item("api#3 went out", { body: "web#7 is next", tsCreated: hoursAgo(5) })).then, null);
+});
+
+test("bare numbers go on a list of PRs, but aren't any count", () => {
+  const named = (s) => prBoard({ queue: { red: [item(s)] }, prs: [webPr(), webPr({ number: 8, url: "w8", branch: "b8" }), webPr({ number: 9, url: "w9", branch: "b9" }), apiPr()] }).issues.map((c) => c.key).sort();
+  assert.deepEqual(named("Queue: api 3 (landing page), then web 7, 8, 9. All green"), ["my-api#3", "my-web#7", "my-web#8", "my-web#9"]);
+  assert.deepEqual(named("Are the old my-web PRs 7, 8 still live?"), ["my-web#7", "my-web#8"]);
+  assert.deepEqual(named("Old web PRs: #7 and #8 can close"), ["my-web#7", "my-web#8"]);
+  assert.deepEqual(named("web#7, 8 checks left"), ["my-web#7"]);
+});
