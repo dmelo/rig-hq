@@ -64,10 +64,11 @@ const namesOf = (repos) => new Map([
   ...repos.map((r) => [short(r).toLowerCase(), r]),
 ]);
 // "web#7", "web 7", "web PR 7", "…/web/pull/7": the repo's name, then this.
-const NUMBERED = "(?:\\s*#\\s*|\\s+(?:PR\\s*#?\\s*)?|/pull/)";
+const NUMBERED = "(?:\\s*#\\s*|\\s+(?:PRs?\\s*#?\\s*)?|/pull/)";
 const nameIn = (names) => `(?<![\\w-])(?:${[...names.keys()].map(escape).join("|")})`;
 export const prPattern = (repos) => `${nameIn(namesOf(repos))}${NUMBERED}\\d+`;
-const prRef = (names) => `(?<![\\w-])(?<name>${[...names.keys()].map(escape).join("|")})${NUMBERED}(?<num>\\d+)(?![\\w:]\\d|\\w)`;
+// With one repo, "#7" and "PR 7" can only be its own.
+const prRef = (names) => `(?:(?<![\\w-])(?<name>${[...names.keys()].map(escape).join("|")})${NUMBERED}${new Set(names.values()).size === 1 ? "|(?<![\\w/-])(?:PRs?\\s*#?\\s*|#)" : ""})(?<num>\\d+)(?![\\w:]\\d|\\w)`;
 
 // The PRs a summary is about: like leadingKeys, but in a list the repo is named
 // once ("web#7, #8"), each may have its commit or a remark in brackets, and those that come "after" are
@@ -80,7 +81,7 @@ function leadingPrs(summary, repos) {
   const first = new RegExp(ref, "gi");
   const next = new RegExp(`^\\s*(?:(?:[+,&/]|and\\b|then\\b)\\s*)+(?:${ref}|(?:#|(?<=/))(?<also>\\d+)(?!\\w))`, "i");
   for (let m; (m = first.exec(text)) && m.index <= LEAD_IN;) {
-    let name = m.groups.name, at = m.index + m[0].length;
+    let name = m.groups.name ?? [...names.keys()][0], at = m.index + m[0].length;
     const key = (num) => `${short(names.get(name.toLowerCase()))}#${num}`, keys = [key(m.groups.num)];
     if (/^\s*\.\.+\s*#?\d/.test(text.slice(at))) return []; // "web#7..9": about the lot
     for (let n; (n = next.exec(text.slice(at))); at += n[0].length) {
@@ -147,7 +148,11 @@ const CONDITION = /(?:^\(|[,;]|\bmerges?)\s*(?:only\s+)?(?:after|assuming|provid
 const IF_FIRST = /\b(?:once|when|if|until|unless|after|pending|assuming|provided)\b/i;
 // A sentence of its own that tells the reader to wait with it.
 const HOLD = /^\s*(?:please\s+)?(?:hold|wait|blocked|needs?)\b/i;
-const MERGE_IF = /^\s*(?:please\s+)?(?:only (?:merge|after)|merges? (?:only|after|once|when|if))\b/i;
+const MERGE_IF = /(?:^|:)\W*(?:please\s+)?(?:only (?:merge|after)|(?:merges?|ships?|releases?|goes|lands?|deploys?)\b\W*(?:order\b\W*)?(?:only|after|once|when|if))\b/i;
+const HOLD_IT = /^[\s#*>-]*(?:please\s+)?(?:(?:do not|don['’]t) merge\b(?!\s+(?:main|master)\b)|hold\b|wait (?:for|on|until)\b)/i;
+const WAIT_FOR = /:\s*wait (?:for|on|until)\b/i;
+// "merge api 3 first": group 1 is what goes first.
+const GOES_FIRST = /(?:^|[,:]|\bthen)\s*(?:merge|release|ship|land|deploy)\s+(.{1,60}?)\s+first\b/i;
 // Remarks in brackets are left out, unless they take the READY back.
 const clauses = (text) => text.replace(/\([^()]*\)/g, (r) => (SURELY_NOT.test(r) || CONDITION.test(r) ? " but not ready " : " ")).split(/[;\n]|\.(?=\s|$)/);
 
@@ -175,18 +180,18 @@ function covers(summary, pr, siblings) {
 }
 
 // The reviewers' "no".
-const FIX_FIRST = /\bfix[- ]first\b|\b(?:needs|requests|requested) changes\b|\bon hold\b|\bhold (?:it|off|the merge)\b/i;
+const FIX_FIRST = /\bfix[- ]first\b|\b(?:needs|requests|requested) changes\b|\bchanges requested\b|\bon hold\b|\b(?:hold|held|holding)\b(?=\s*(?:$|[:,.;]|(?:for|until|it|off|the merge)\b|[\w-]*#\d))/i;
 const OVER = "(?:closed|fixed|resolved|addressed|cleared|done|answered)";
 const FIXED = new RegExp(`\\bfix first(?:\\s+(?:points?|findings?|items?|notes?))?(?:\\s+(?:is|are|was|were|all|both|now))*\\s+${OVER}\\b|\\b${OVER}\\s+(?:(?:the|its|all|both|codex['’]s)\\s+)*fix first\\b`, "i");
 
 // `mine`: the item is about this PR; otherwise it only names it, and counts for
 // what it says of it by name.
-function takenBack(i, pr, siblings, sure, mine) {
+function takenBack(i, pr, siblings, sure, mine, isPr) {
   const me = new RegExp(refTo(pr)), others = siblings.filter((p) => p !== pr).map((p) => new RegExp(refTo(p)));
   const about = (c) => me.test(c) || new RegExp(`(?:(?<!\\w)#|\\bPR\\s*#?\\s*)${pr.number}(?!\\w)`).test(c) || (c.match(COMMIT) ?? []).some((h) => pr.head.startsWith(h));
   // Whether it is about another PR: not one it only waits for ("not READY until
   // #3 lands"), nor any other number ("finding #3").
-  const upTo = (c) => c.replace(/\b(?:until|till|after|before|once|when|unless)\b.*/is, "");
+  const upTo = (c) => c.replace(/\b(?:until|till|after|before|once|when|unless)\b(?!\s+\d+[:h]).*/is, "");
   const elsewhere = (c) => {
     const said = upTo(c);
     return others.some((o) => o.test(said)) || siblings.some((p) => p !== pr && new RegExp(`(?<!\\w)#${p.number}(?!\\w)`).test(said));
@@ -196,21 +201,29 @@ function takenBack(i, pr, siblings, sure, mine) {
   // after api 3" isn't about api 3, but about what this item reports.
   const reported = sure && covers(i.summary ?? "", pr, siblings);
   const fix = (c) => sure && FIX_FIRST.test(c) && !FIXED.test(c);
+  // The PRs of one card go together, in whatever order.
+  const card = isPr ? [pr] : siblings;
+  const first = (c) => { const x = GOES_FIRST.exec(c)?.[1]; return /#\d|\w \d/.test(x ?? "") && !about(x) && !card.some((p) => new RegExp(refTo(p)).test(x)); };
+  const waits = (c) => MERGE_IF.test(c) && !/\bafter (?:the|its|this) merge\b/i.test(c);
+  // A body names PRs that no summary does.
+  const other = (c) => elsewhere(c) || (upTo(c).match(/[\w-]*#\d+/g) ?? []).some((x) => !about(x));
   if (!mine) return clauses(i.summary ?? "").some((c) => (no(c) || fix(c)) && about(upTo(c)));
-  return clauses(i.summary ?? "").some((c) => (reported && MERGE_IF.test(c))
+  return clauses(i.summary ?? "").some((c) => (sure && (waits(c) || WAIT_FOR.test(c) || (reported && first(c))))
       || ((no(c) || fix(c) || (reported && HOLD.test(c))) && (about(c) || !elsewhere(c))))
     // A report's text may tell of an earlier "Fix first".
     || clauses(String(i.body ?? "")).some((c) => (no(c) || (fix(c) && !reported)) && about(c))
+    // The text on a card of several PRs gives their order.
+    || (sure && isPr && clauses(String(i.body ?? "").replace(/\*\*/g, "")).some((c) => (waits(c) || HOLD_IT.test(c)) && !other(c)))
     || (!reported && clauses(String(i.body ?? "")).some((c) => fix(c) && /^[\s#*]*(?:verdict\W*)?fix first\b/i.test(c) && !elsewhere(c)));
 }
 
 // `named`: other items that name the PR; they can only take a READY back.
-function report(pr, items, leads, siblings, named = []) {
+function report(pr, items, leads, siblings, named = [], isPr = false) {
   let changed = false;
   const own = new Set(items);
   for (const i of [...own, ...named.filter((i) => !own.has(i))].filter((i) => involves(i, leads)).sort((a, b) => time(b.tsCreated) - time(a.tsCreated))) {
     if (i.state === "canceled" || i.state === "failed" || i.closureReason === "canceled") continue;
-    if (takenBack(i, pr, siblings, true, own.has(i))) break;
+    if (takenBack(i, pr, siblings, true, own.has(i), isPr)) break;
     if (!own.has(i)) continue;
     if (covers(i.summary ?? "", pr, siblings)) {
       if (i.state === "denied" || i.closureReason === "denied") break;
@@ -322,10 +335,11 @@ function isWork(b, prs) {
 }
 
 // Branches that pull requests go into, and that are nobody's piece of work.
-export const LONG_LIVED = /^(?:main|master|trunk|develop|development|dev|integration|test|testing|qa|uat|stage|staging|beta|canary|production|prod|next|releases?[-_/].*)$/i;
+export const LONG_LIVED = /^(?:main|master|trunk|develop|development|dev|integration|test|testing|qa|uat|stage|staging|beta|canary|preview|demo|sandbox|acceptance|rc|hotfix|pre-?prod|production|prod|live|next|v?\d[\w.]*|(?:release|staging)s?(?:[-_/].*)?)$/i;
 
 // The PR whose branch this one goes into: the open one, or else the newest.
-const under = (pr, prs) => (!pr.base || LONG_LIVED.test(pr.base) ? undefined
+// A branch that merged more than once is a shared one too.
+const under = (pr, prs) => (!pr.base || LONG_LIVED.test(pr.base) || prs.filter((o) => o.state === "merged" && o.repo === pr.repo && o.branch === pr.base && !o.fork).length > 1 ? undefined
   : prs.filter((o) => o !== pr && o.repo === pr.repo && o.branch === pr.base && !o.fork)
     .sort((a, b) => (b.state === "open") - (a.state === "open") || time(b.updatedAt) - time(a.updatedAt))[0]);
 
@@ -464,7 +478,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     // The other PRs its reports may be about.
     const named = isPr ? naming.get(key) ?? [] : [];
     const siblings = isPr ? [...new Set([...all, ...[...e.items, ...named].flatMap((i) => namedPrs(i.summary, t.repos)).map((k) => ownCard.get(k)).filter(Boolean)])] : all;
-    const reports = new Map(open.map((p) => [p, report(p, e.items, leads, siblings, named)]));
+    const reports = new Map(open.map((p) => [p, report(p, e.items, leads, siblings, named, isPr)]));
     const readyAt = open.length ? Math.min(...[...reports.values()].map((r) => r.at)) : 0;
     const shown = [...open, ...merged, ...(open.length || merged.length ? [] : closed)].map((p) => ({
       repo: short(p.repo), number: p.number, url: p.url, title: p.title, state: p.state, draft: p.draft,
@@ -491,6 +505,8 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
       title: tracker[key]?.title || stripKey(shown[0]?.title, t.issues) || stripKey(latest?.summary, t.issues) || null,
       prs: shown, ready: { of: open.length, count: readyCount },
       blockers, waits: waits.map((b) => ({ ...b, sinceReady: stage === "ready" && time(b.since) > readyAt })),
+      // The rules can't know every way to say "wait": a ready card shows the lead's last words.
+      said: stage === "ready" ? stripKey(items.filter((i) => involves(i, leads)).sort((a, b) => time(b.tsCreated) - time(a.tsCreated))[0]?.summary, t.issues) || null : null,
       quiet: !settled && lastAt > 0 && now - lastAt > QUIET_MS,
       lastAt: lastAt ? new Date(lastAt).toISOString() : null,
       seats: [...new Set(e.branches.map((b) => b.seat))],

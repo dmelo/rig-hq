@@ -665,7 +665,7 @@ function cardHtml(c) {
   return `<article class="${pinOf(c)}${open ? " open" : ""}" data-key="${esc(c.id ?? c.key)}" tabindex="0" aria-expanded="${open}">
     <div class="top"><b>${link(c.url, [c.key, ...c.also].join(", "))}</b><span>${c.quiet ? "quiet · " : ""}${c.stage === "done" ? `merged ${ago(mergedAt(c))} ago` : c.lastAt ? ago(Date.parse(c.lastAt)) : ""}</span></div>
     <div class="title">${esc(c.title ?? "")}</div>
-    ${note ? `<div class="note">${esc(note)}</div>` : ""}${clash ? `<div class="note">${esc(clash)}</div>` : ""}${why ? `<div class="why ${why[0]}">${esc(why[1])}</div>` : ""}${more}</article>`;
+    ${c.said ? `<div class="note" title="${esc(c.said)}">Lead: ${esc(c.said)}</div>` : ""}${note ? `<div class="note">${esc(note)}</div>` : ""}${clash ? `<div class="note">${esc(clash)}</div>` : ""}${why ? `<div class="why ${why[0]}">${esc(why[1])}</div>` : ""}${more}</article>`;
 }
 
 function renderBoard() {

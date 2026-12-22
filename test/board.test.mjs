@@ -693,3 +693,40 @@ test("a condition anywhere in a report's brackets holds it", () => {
 test("a PR into a shared branch isn't held by that branch's old release PR", () => {
   for (const base of ["qa", "stage", "release-2.0"]) assert.equal(only({ queue: { red: [item("AB-1 READY: web 7 at abc1234")] }, prs: [pr({ base }), pr({ number: 5, url: "w5", title: "Promote", branch: base, base: "main", state: "merged", mergedAt: hoursAgo(50) })] }).stage, "ready", base);
 });
+
+test("a report's condition holds it, in its text too, and so does a later hold", () => {
+  const prs = [webPr(), webPr({ number: 8, url: "w8", branch: "b8" }), apiPr()];
+  const report = (s, body) => stages({ queue: { red: [item(s, { body })] }, prs })["my-web#7"];
+  for (const b of ["Merges only after api#3 is released.", "**Merge:** only after api#3 is released.", "Release order: after a release of the API.", "Do not merge yet.", "Hold #7."]) assert.equal(report("web#7 both READY at abc1234", b), "review", b);
+  for (const b of ["Don't merge web#8 either.", "Merge it before api#3.", "Tested after a clean install."]) assert.equal(report("web#7 both READY at abc1234", b), "ready", b);
+  for (const s of ["ships after api#3", "release after api#3", "goes after api#3", "merge api#3 first", "held for the design"]) assert.equal(report(`web#7 both READY at abc1234; ${s}`), "review", s);
+  for (const s of ["merge web#7 first", "merge it first", "after the merge, check the logs"]) assert.equal(report(`web#7 both READY at abc1234; ${s}`), "ready", s);
+  const then = (later) => after("web#7 BOTH READY (abc1234)", later, { prs });
+  for (const s of ["web#7: hold", "Hold web#7: it loses data", "web#7: hold until the release", "Follow-ups queued; web#7 held for dev-web", "holding web#7 and api#3", "web#7: merge only after api#3", "web#7: wait for api#3", "web#7: changes requested"]) assert.equal(then(s), "review", s);
+  for (const s of ["web#7: approved, merging", "web#7: waiting for Sam's merge", "holding api#3 and web#8", "web#7: headers hold their place now"]) assert.equal(then(s), "ready", s);
+});
+
+test("the order of one issue's own PRs is no reason to wait", () => {
+  const one = (s) => only({ queue: { red: [item(s)] }, prs: [pr(), pr({ repo: "acme/api", number: 3, url: "a3", branch: "AB-1-api", head: "fff0001" + "0".repeat(33) })] }).stage;
+  assert.equal(one("AB-1 READY: web 7 at abc1234, api 3 at fff0001; merge api 3 first"), "ready");
+  assert.equal(one("AB-1 READY: web 7 at abc1234, api 3 at fff0001; merge api 9 first"), "review");
+});
+
+test("a ready card says what the lead said last", () => {
+  const c = prBoard({ queue: { red: [item("web#7 BOTH READY (abc1234), Sam to pick the wording"), item("web#7: a dev's note", { sourceSession: "dev-web@red", destinationSession: "orch-lead@red", tsUpdated: hoursAgo(0.1) })] }, prs: [webPr()] }).issues[0];
+  assert.deepEqual([c.stage, c.said], ["ready", "BOTH READY (abc1234), Sam to pick the wording"]);
+});
+
+test("a branch that merged more than once is a shared one", () => {
+  const stage = (base, ...merged) => only({ queue: { red: [item("AB-1 READY: web 7 at abc1234")] }, prs: [pr({ base }), ...merged.map((n) => pr({ number: n, url: "w" + n, title: "Promote", branch: base, base: "main", state: "merged", mergedAt: hoursAgo(n) }))] }).stage;
+  assert.deepEqual([stage("release", 5), stage("v2", 5), stage("preprod", 5), stage("epic/checkout", 5, 6), stage("epic/checkout", 5)], ["ready", "ready", "ready", "ready", "review"]);
+});
+
+test("a team with one repo can leave its name out", () => {
+  const t = parseConfig({ teams: { red: { repos: ["acme/my-web"] } } });
+  const at = (s) => board({ teams: t, queue: { red: [item(s)] }, prs: [webPr(), webPr({ number: 8, url: "w8", branch: "b8" })] })[0].issues.map((c) => [c.key, c.stage]);
+  assert.deepEqual(at("#7 READY at abc1234"), [["my-web#7", "ready"]]);
+  assert.deepEqual(at("PR 7 READY at abc1234"), [["my-web#7", "ready"]]);
+  assert.deepEqual(at("PRs #7, #8 are up").sort(), [["my-web#7", "review"], ["my-web#8", "review"]]);
+  assert.deepEqual(stages({ queue: { red: [item("#7 READY at abc1234")] }, prs: [webPr()] }), {}); // two repos: whose 7?
+});
