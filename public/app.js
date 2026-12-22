@@ -59,16 +59,9 @@ function coffeeRoom(seatCount) {
   return { kind: "coffee", tcols, trows, tables, w: SIDE * 2 + AISLE + tcols * TABLE_DX + 8, h: WALL + 20 + trows * TABLE_DY + 8 + SIDE };
 }
 
-function layout() {
-  const avail = Math.max(260, Math.floor(canvas.parentElement.clientWidth / P) - 4);
-  const seatCount = world.rigs.reduce((n, r) => n + r.seats.length, 0);
-  const list = [
-    { kind: "boss", w: BOSS_W, h: BOSS_H },
-    ...[...world.rigs].sort((a, b) => a.name.localeCompare(b.name)).map(rigRoom),
-    coffeeRoom(seatCount), // last: it's big and says the least
-  ];
-  // Pack rooms into bands: a row above a hallway, a row below it.
-  bands = [];
+// Packs rooms into bands: a row above a hallway, a row below it.
+function pack(list, avail) {
+  const bands = [];
   let band = null;
   for (const r of list) {
     if (!band) bands.push((band = { top: [], bottom: [], topW: SPINE, botW: SPINE }));
@@ -77,21 +70,40 @@ function layout() {
     else { bands.push((band = { top: [r], bottom: [], topW: SPINE + r.w, botW: SPINE })); }
   }
   let y = 4;
-  worldW = 0;
   bands.forEach((b, bi) => {
-    const topH = Math.max(0, ...b.top.map((r) => r.h));
-    const botH = Math.max(0, ...b.bottom.map((r) => r.h));
-    b.y = y; b.corrY = y + topH; b.cy = b.corrY + CORR / 2;
+    b.corrY = y + Math.max(0, ...b.top.map((r) => r.h)); b.cy = b.corrY + CORR / 2;
     b.right = Math.max(b.topW, b.botW);
     let x = SPINE;
     for (const r of b.top) { Object.assign(r, { x, y: b.corrY - r.h, band: bi, doorSide: "bottom" }); x += r.w; }
     x = SPINE;
     for (const r of b.bottom) { Object.assign(r, { x, y: b.corrY + CORR, band: bi, doorSide: "top" }); x += r.w; }
-    y = b.corrY + CORR + botH + 6;
-    worldW = Math.max(worldW, b.right + 4);
+    y = b.corrY + CORR + Math.max(0, ...b.bottom.map((r) => r.h)) + 6;
   });
-  worldH = y;
+  return { bands, h: y, floorY: bands.at(-1).corrY + CORR };
+}
+
+let shape = ""; // where every room is, to notice when they move
+function layout() {
+  const avail = Math.max(260, Math.floor(canvas.parentElement.clientWidth / P) - 4);
+  const seatCount = world.rigs.reduce((n, r) => n + r.seats.length, 0);
+  const list = [
+    { kind: "boss", w: BOSS_W, h: BOSS_H },
+    ...[...world.rigs].sort((a, b) => a.name.localeCompare(b.name)).map(rigRoom),
+    coffeeRoom(seatCount), // last: it's big and says the least
+  ];
+  // The coffee room goes last: in the next free place, or tucked under the last
+  // row with its door on the left hallway, whichever makes the office shorter.
+  const cafe = list.at(-1);
+  const plain = pack(list, avail), tucked = pack(list.slice(0, -1), avail);
+  const under = Math.max(tucked.floorY, ...tucked.bands.at(-1).bottom.filter((r) => r.x < SPINE + cafe.w).map((r) => r.y + r.h));
+  const tuckedH = Math.max(tucked.h, under + cafe.h + 6);
+  const tuck = tucked.bands.at(-1).bottom.length > 0 && tuckedH < plain.h;
+  bands = (tuck ? pack(list.slice(0, -1), avail) : pack(list, avail)).bands; // packing places the rooms, so the chosen one runs last
+  if (tuck) Object.assign(cafe, { x: SPINE, y: under, band: -1, doorSide: "left" });
+  worldW = Math.max(...list.map((r) => r.x + r.w), ...bands.map((b) => b.right)) + 4;
+  worldH = tuck ? tuckedH : plain.h;
   rooms = list;
+  const taken = coffee?.taken; // seats keep their spots across redraws
   for (const r of rooms) {
     const ix = r.x + SIDE, iy = r.y + WALL;
     r.ix = ix; r.iy = iy;
@@ -100,6 +112,11 @@ function layout() {
       r.door = { x: r.doorX, y: r.y + r.h - 1 };
       r.inside = { x: r.doorX, y: r.y + r.h - SIDE - 5 };
       r.out = { x: r.doorX, y: bands[r.band].cy };
+    } else if (r.doorSide === "left") { // straight onto the left hallway
+      r.doorY = iy + 34;
+      r.door = { x: r.x + 1, y: r.doorY };
+      r.inside = { x: r.doorX, y: r.doorY };
+      r.out = { x: SPINE / 2, y: r.doorY };
     } else {
       r.door = { x: r.doorX, y: r.y + 4 };
       r.inside = { x: r.doorX, y: iy + 4 };
@@ -109,6 +126,7 @@ function layout() {
     if (r.kind === "coffee") coffee = r;
   }
   boss.desk = { x: boss.x + boss.w / 2 + 10, y: boss.iy + 30 };
+  coffee.taken = taken;
   coffee.spots = [];
   for (let t = 0; t < coffee.tables; t++) {
     const tx = coffee.ix + AISLE + 10 + (t % coffee.tcols) * TABLE_DX + 8;
@@ -116,6 +134,11 @@ function layout() {
     coffee.spots.push({ x: tx, y: ty - 3, dir: "down", t }, { x: tx - 10, y: ty + 4, dir: "right", t }, { x: tx + 10, y: ty + 4, dir: "left", t }, { x: tx, y: ty + 13, dir: "up", t });
   }
   coffee.tableXY = Array.from({ length: coffee.tables }, (_, t) => ({ x: coffee.ix + AISLE + 18 + (t % coffee.tcols) * TABLE_DX, y: coffee.iy + 26 + Math.floor(t / coffee.tcols) * TABLE_DY }));
+
+  // The rooms moved (a resize, a new seat): everyone goes straight to their new place.
+  const now = rooms.map((r) => [r.rig?.id ?? r.kind, r.x, r.y, r.w, r.h, r.tables]).join();
+  if (now !== shape) for (const c of chars.values()) { releaseSpot(c); c.path = []; c.loc = null; }
+  shape = now;
 
   for (const r of rooms) if (r.kind === "rig") r.rig.seats.forEach((s, i) => ensureChar(s, r, seatGeom(r, i)));
   const live = new Set(world.rigs.flatMap((r) => r.seats.map((s) => s.session)));
@@ -364,6 +387,7 @@ function drawRoomShell(r, floorA, floorB, wallFace, sign, sub) {
   R(r.x, r.y + r.h - SIDE, r.w, SIDE, "#2b2d33");
   // doorway
   if (r.doorSide === "bottom") { R(r.doorX - 5, r.y + r.h - SIDE, 10, SIDE, "#8d8f96"); }
+  else if (r.doorSide === "left") R(r.x, r.doorY - 8, SIDE, 11, "#8d8f96");
   else { R(r.doorX - 5, r.y, 10, WALL, floorA); R(r.doorX - 6, r.y, 1, WALL, "#2b2d33"); R(r.doorX + 5, r.y, 1, WALL, "#2b2d33"); }
   // name plaque
   // name plaque by the door, with the room's status on a second line
@@ -383,8 +407,9 @@ function personStyle(c) {
 function drawHallways() {
   const floor = "#9a9ca3", line = "#8a8c93", runner = "#7b5a4a";
   const first = bands[0], lastB = bands[bands.length - 1];
-  R(0, first.corrY, SPINE, lastB.corrY + CORR - first.corrY, floor);
-  R(SPINE / 2 - 3, first.corrY, 6, lastB.corrY + CORR - first.corrY, runner);
+  const end = Math.max(lastB.corrY + CORR, coffee.doorSide === "left" ? coffee.doorY + 10 : 0);
+  R(0, first.corrY, SPINE, end - first.corrY, floor);
+  R(SPINE / 2 - 3, first.corrY, 6, end - first.corrY, runner);
   for (const b of bands) {
     R(0, b.corrY, b.right, CORR, floor);
     for (let xx = 0; xx < b.right; xx += 10) R(xx, b.corrY, 1, CORR, line);
