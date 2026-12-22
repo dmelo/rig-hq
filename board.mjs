@@ -6,6 +6,9 @@
 //   - the branch each seat has checked out;
 //   - the repos' pull requests on GitHub.
 //
+// If the team's issues are in Jira, its status is read too: it can take an issue
+// off the board (done, nothing open) but never says how far along the work is.
+//
 // This file is the rules only (no I/O), so they can be tested; board-source.mjs
 // does the reading.
 //
@@ -30,6 +33,7 @@ export function leadingKeys(summary, pattern) {
   const text = String(summary ?? "");
   const m = new RegExp(`\\b(?:${pattern})\\b`).exec(text);
   if (!m || m.index > LEAD_IN) return [];
+  if (/^\s*\.\.+\s*\S*\d/.test(text.slice(m.index + m[0].length))) return []; // "CS-1..9": about the lot, not the first
   const keys = [m[0]];
   const prefix = m[0].replace(/\d+$/, "");
   let rest = text.slice(m.index + m[0].length);
@@ -97,7 +101,8 @@ const stripKey = (text, pattern) => String(text ?? "")
 // prs:      [{ repo, number, url, title, branch, head, state: "open"|"merged"|"closed",
 //              draft, checks: "passing"|"failing"|"pending"|null, updatedAt, mergedAt,
 //              conflict: true|false|null (GitHub hasn't worked it out yet) }]
-export function deriveBoard({ teams, queue, branches, prs, boss, now = Date.now() }) {
+// tracker:  { key: { status, done, title } }, for the issues Jira answered about
+export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, now = Date.now() }) {
   // 1. What each team says about each issue.
   const mine = new Map(teams.map((t) => {
     const issues = new Map();
@@ -141,6 +146,9 @@ export function deriveBoard({ teams, queue, branches, prs, boss, now = Date.now(
     } else if (e.branches.length || now - lastItem < RECENT_DAYS * DAY) stage = "building";
     else return null;
 
+    const jira = tracker[key] ?? null;
+    if (stage === "building" && jira?.done) return null; // finished somewhere this board doesn't look
+
     const shown = [...open, ...merged].map((p) => ({
       repo: short(p.repo), number: p.number, url: p.url, title: p.title, state: p.state, draft: p.draft,
       checks: p.checks, conflict: p.conflict, mergedAt: p.mergedAt,
@@ -164,7 +172,8 @@ export function deriveBoard({ teams, queue, branches, prs, boss, now = Date.now(
     const latest = items[0];
     return {
       key, stage, url: t.url ? t.url.replace("{key}", key) : null,
-      title: stripKey(shown[0]?.title, t.issues) || stripKey(latest?.summary, t.issues) || null,
+      jira: jira && { status: jira.status, done: jira.done },
+      title: jira?.title || stripKey(shown[0]?.title, t.issues) || stripKey(latest?.summary, t.issues) || null,
       prs: shown, ready: { of: open.length, count: readyCount },
       blockers, waits,
       quiet: !settled && now - lastAt > QUIET_MS,

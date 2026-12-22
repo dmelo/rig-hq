@@ -20,6 +20,7 @@ test("a summary is about its first key and those chained to it, not later mentio
   assert.deepEqual(leadingKeys("AB-1/2/3: three", "AB-\\d+"), ["AB-1", "AB-2", "AB-3"]);
   assert.deepEqual(leadingKeys("READY, due today: AB-9 web 7", "AB-\\d+"), ["AB-9"]);
   assert.deepEqual(leadingKeys("nothing here", "AB-\\d+"), []);
+  assert.deepEqual(leadingKeys("Sweep AB-1..9: nine PRs", "AB-\\d+"), []);
   assert.deepEqual(leadingKeys("Follow-ups closed on my side; three are left over (AB-8 check)", "AB-\\d+"), []);
 });
 
@@ -102,6 +103,16 @@ test("issues closed by the same PR share a card", () => {
   assert.deepEqual([c.key, c.also, c.title], ["AB-1", ["AB-2"], "Add export"]);
 });
 
+test("done in Jira: off the board, unless a PR is still open or just merged", () => {
+  const queue = { red: [item("AB-1: note")] };
+  const tracker = { "AB-1": { status: "Closed", done: true, title: "Export orders" } };
+  assert.equal(only({ queue }).stage, "building");
+  assert.equal(board({ queue, tracker })[0].issues.length, 0);
+  const open = only({ queue, tracker, prs: [pr()] });
+  assert.deepEqual([open.stage, open.jira, open.title], ["review", { status: "Closed", done: true }, "Export orders"]);
+  assert.equal(only({ queue, tracker, prs: [pr({ state: "merged", mergedAt: hoursAgo(2) })] }).stage, "done");
+});
+
 test("an issue nobody touched for a day is quiet; a ready one isn't", () => {
   const old = { tsCreated: hoursAgo(50), tsUpdated: hoursAgo(50) };
   const stale = [pr({ updatedAt: hoursAgo(50) })];
@@ -132,7 +143,7 @@ test("sums up checks", () => {
 
 test("config: fills defaults and refuses what it can't use", () => {
   assert.deepEqual(parseConfig({ teams: { red: { issues: "AB-\\d+", repos: ["acme/web"] } } }),
-    [{ rig: "red", issues: "AB-\\d+", url: null, lead: "pm-lead", repos: ["acme/web"] }]);
+    [{ rig: "red", issues: "AB-\\d+", url: null, lead: "pm-lead", repos: ["acme/web"], jira: false }]);
   assert.throws(() => parseConfig({}), /no teams/);
   assert.throws(() => parseConfig({ teams: { red: {} } }), /needs "issues"/);
   assert.throws(() => parseConfig({ teams: { red: { issues: "A", repos: ["--web"] } } }), /owner\/name/);

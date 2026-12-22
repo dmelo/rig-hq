@@ -1,19 +1,22 @@
 // Reads what the work board is made of (the rules are in board.mjs): the config,
 // the rigs' queues, the seats' checked-out branches and GitHub's pull requests.
-// All of it read-only. Pull requests come from the `gh` CLI, with its login.
+// All of it read-only. Pull requests come from the `gh` CLI and issue statuses
+// from Jira's `acli`, each with its own login.
 
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { checksOf, deriveBoard } from "./board.mjs";
 
 export const CONFIG_PATH = process.env.RIG_HQ_BOARD
   || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "rig-hq", "board.json");
 const QUEUE_LIMIT = 500, OPEN_LIMIT = 100, PAST_LIMIT = 200;
 
+// A service's PATH often lacks ~/.local/bin, where acli tends to be.
+const env = { ...process.env, PATH: [process.env.PATH, join(homedir(), ".local", "bin")].filter(Boolean).join(delimiter) };
 const run = (cmd, args, timeout = 30000) => new Promise((resolve, reject) =>
-  execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout }, (err, out, stderr) =>
+  execFile(cmd, args, { maxBuffer: 32 * 1024 * 1024, timeout, env }, (err, out, stderr) =>
     (err ? reject(new Error(String(stderr || err.message).trim().split("\n")[0])) : resolve(out))));
 
 // null when there is no config file: the board is off.
@@ -30,7 +33,7 @@ export function parseConfig(raw) {
     const repos = t.repos ?? [];
     if (!Array.isArray(repos) || repos.some((r) => !/^[\w.-]+\/[\w.-]+$/.test(r))) throw new Error(`board config: ${rig}'s "repos" must be a list of "owner/name"`);
     if (t.url != null && !/^https?:\/\//.test(t.url)) throw new Error(`board config: ${rig}'s "url" must start with http:// or https://`);
-    return { rig, issues: t.issues, url: t.url ?? null, lead: t.lead ?? "pm-lead", repos };
+    return { rig, issues: t.issues, url: t.url ?? null, lead: t.lead ?? "pm-lead", repos, jira: t.jira === true };
   });
   if (!teams.length) throw new Error("board config: no teams");
   return teams;
@@ -53,6 +56,16 @@ const listPrs = async (repo) => {
   ]);
   return [...open, ...past.filter((p) => p.state !== "open")];
 };
+
+// Jira's status for each key. A key Jira doesn't know is just left out.
+async function jiraStatuses(keys) {
+  const known = keys.filter((k) => /^[A-Z][A-Z0-9_]*-\d+$/.test(k)); // goes into a query
+  if (!known.length) return {};
+  const out = await run("acli", ["jira", "workitem", "search", "--jql", `key in (${known.join(",")})`,
+    "--fields", "key,summary,status", "--limit", String(known.length), "--json"], 60000);
+  return Object.fromEntries(JSON.parse(out).map(({ key, fields: f }) =>
+    [key, { status: f.status.name, done: f.status.statusCategory?.key === "done", title: f.summary }]));
+}
 
 // A checkout's branch and its GitHub repo; null for a folder that isn't one.
 async function checkout(cwd) {
@@ -115,8 +128,18 @@ export function boardReader({ getJson, folders, boss }) {
       extra.set(id, found);
     }));
 
+    const known = { teams, queue, branches, prs: [...prs, ...[...extra.values()].flat()], boss };
+    let result = deriveBoard(known);
+    // Ask Jira only about the issues that would be on the board.
+    const inJira = teams.filter((t) => t.jira).map((t) => new RegExp(`^(?:${t.issues})$`));
+    const keys = [...new Set(result.flatMap((t) => t.issues.flatMap((c) => [c.key, ...c.also])))].filter((k) => inJira.some((p) => p.test(k)));
+    if (keys.length) {
+      const tracker = await keep("Jira", () => jiraStatuses(keys));
+      result = deriveBoard({ ...known, tracker });
+    }
+
     return {
-      teams: deriveBoard({ teams, queue, branches, prs: [...prs, ...[...extra.values()].flat()], boss }),
+      teams: result,
       updatedAt: new Date().toISOString(), stale, error: null,
       unsure: prs.some((p) => p.unsure),
     };
