@@ -1,14 +1,14 @@
 # Rig HQ
 
-A pixel-art office for your AI coding agents. Rig HQ shows the [OpenRig](https://openrig.dev) teams running Claude Code and Codex as people at work: every rig is a room off a hallway, every seat is a little person at a desk, and you have the corner office. See at a glance who's working, who's idle and who's waiting on you, and watch any agent's terminal live.
+A pixel-art office for your AI coding agents. Rig HQ shows the [OpenRig](https://openrig.dev) teams running Claude Code and Codex as people at work: every rig is a room off a hallway, every seat is a little person at a desk, and you have the corner office. See at a glance who's working, who's idle and who's waiting on you, which issues each team has in flight, and watch any agent's terminal live.
 
-![Rig HQ in demo mode, animated: seats typing at their desks, people walking the hallway between rooms, hand-off speech bubbles, idle seats with mugs in the coffee room, and a seat queued at the boss's door](docs/demo.gif)
+![Rig HQ in demo mode, animated: seats typing at their desks, people walking the hallway between rooms, hand-off speech bubbles, idle seats with mugs in the coffee room, and a seat queued at the boss's desk under a corkboard of issues](docs/demo.gif)
 
 **Where someone is tells you their state:**
 
 - **At their desk:** working. They type, their screen scrolls green, and a "…" bubble floats over them.
 - **In the coffee room:** idle, mug in hand. A seat heads there 15 seconds after going idle, so quick hand-offs don't send people back and forth.
-- **Queued at your door:** they need you: a permission or selection prompt, or the seat is held, errored or flagged for attention. This follows the same rule as `rig ps`'s attention count. They line up in the order they started waiting, with a red "!", and the side panel lists each one with its `tmux attach` command. Answer the prompt and they walk back.
+- **Queued at your door:** they need you: a permission or selection prompt, or the seat is held, or was flagged by OpenRig and doesn't look alive. This is close to `rig ps`'s attention count but not the same: Rig HQ also checks the seat's screen (see [How it works](#how-it-works)). They line up in the order they started waiting, with a red "!", and the side panel lists each one with its `tmux attach` command. Answer the prompt and they walk back.
 
 **Conversations:** when a seat creates or hands off a queue item, an envelope flies from sender to recipient; a direct `rig send` message flies as a blue note. Either way the sender says what it's about. When one seat answers another seat's prompt, a yellow card flies and the seat walks over to that desk for a while. The side panel keeps the last few hours; click one to replay it.
 
@@ -24,7 +24,9 @@ Hover anyone for their runtime, pod, state and work counts. Claude seats wear th
 - **A message** goes through the daemon, the same as `rig send --raw`: it's pasted and Enter is pressed. OpenRig refuses it while the seat is at a prompt, so a message can't pick an option by accident.
 - Keys and typed characters bypass OpenRig's prompt guard and its audit log, which records `rig send --dangerously-interact`. Rig HQ prints each one it sends to its own console.
 
-**The work board (needs a config file):** a corkboard on your office wall with a row of pins per team, one per issue in flight: green is ready, red is blocked, amber waits on you, grey is moving. Click it for the whole board: a row per team, from building to in review, ready for you and merged. Each card says what's in its way; click one for its pull requests, blockers and latest hand-off. Nobody updates it, and nothing on it can be edited.
+**The work board (needs a config file):** a corkboard on your office wall with a row of pins per team, one per issue in flight: green is ready, red is blocked, amber waits on you, grey is moving. Click it for the whole board: a row per team, from building to in review, ready for you and merged. Each card says what's in its way; click one for its pull requests, blockers and latest hand-off. Nobody updates it, and nothing on it can be edited. Each room's sign counts its issues too.
+
+![The work board in demo mode: a row per team with cards under building, in review, ready for you and merged; one card is open and shows its two pull requests and a failing check](docs/board.png)
 
 ## Run it
 
@@ -86,12 +88,30 @@ If the rigs run on another machine, tunnel the port: `ssh -N -L 7480:127.0.0.1:7
 - A seat's screen comes from `tmux capture-pane`, read twice a second and sent only when it changes (`/api/pane`). Only seats the daemon lists can be opened, and tmux is called without a shell.
 - With input on, `/api/input` takes a message, which goes to the daemon's send route, or a key from a fixed list or a run of printable characters, which go to `tmux send-keys` (`-l` for characters). It answers only seats the daemon lists.
 
+The office is one rectangle at any window width: every row of rooms is as wide as the building and every room as tall as its row, and desks and tables spread out to fill them. Your office comes first, then the rigs by name, and the coffee room last, under the last row when that makes the building shorter. The floor plan is in `public/layout.js`, with tests.
+
 The page is plain JavaScript on a `<canvas>`. All the art is drawn in code, so there are no image assets. The screen panel uses [xterm.js](https://xtermjs.org), loaded from jsDelivr.
 
 ## Limits
 
-- **Tested with OpenRig 0.6.5.** The daemon's HTTP API isn't frozen across releases. Rig HQ ignores fields it doesn't know and shows an unknown state as idle, but a future version may still need changes here.
+- **Used with OpenRig 0.6.5 and 0.7.32.** The daemon's HTTP API isn't frozen across releases. Rig HQ ignores fields it doesn't know and shows an unknown state as idle, but a future version may still need changes here.
 - Direct messages show up a few seconds late, because the outbox is polled rather than streamed.
+- The work board is only as good as what teams write. It relies on queue summaries that start with the issue's key, and on the lead's READY reports naming each pull request's commit. An issue can look ready too early if its work in another repo hasn't started, and one whose pull request is in a repo missing from the config shows as building until Jira says it's done.
+
+## Where things are
+
+| File | |
+|---|---|
+| `server.mjs` | the bridge: reads the daemon, serves the page, streams changes to it |
+| `seat-state.mjs` | whether a seat is working, idle or needs you |
+| `asks.mjs` | "Asks for you" |
+| `board.mjs`, `board-source.mjs` | the work board's rules, and what they read |
+| `demo.mjs` | the invented rigs of demo mode |
+| `public/layout.js` | the floor plan |
+| `public/app.js` | drawing, the side panel, the board and the seat screens |
+| `test/` | tests, run with `npm test` |
+
+The images in `docs/` are recorded in demo mode, so they never show real work.
 
 ## Inspiration
 
