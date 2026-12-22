@@ -11,7 +11,7 @@ import { checksOf, deriveBoard } from "./board.mjs";
 
 export const CONFIG_PATH = process.env.RIG_HQ_BOARD
   || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "rig-hq", "board.json");
-const QUEUE_LIMIT = 500, OPEN_LIMIT = 100, PAST_LIMIT = 200;
+const QUEUE_LIMIT = 1000, OPEN_LIMIT = 300, PAST_LIMIT = 200; // the daemon lists a rig's open items first, whatever their age
 
 // A service's PATH often lacks ~/.local/bin, where acli tends to be.
 const env = { ...process.env, PATH: [process.env.PATH, join(homedir(), ".local", "bin")].filter(Boolean).join(delimiter) };
@@ -52,9 +52,12 @@ const ghPrs = async (repo, args) => JSON.parse(await run("gh", ["pr", "list", "-
 const listPrs = async (repo) => {
   const [open, past] = await Promise.all([
     ghPrs(repo, ["--state", "open", "--json", OPEN_FIELDS, "--limit", String(OPEN_LIMIT)]),
-    ghPrs(repo, ["--state", "all", "--json", PAST_FIELDS, "--limit", String(PAST_LIMIT)]),
+    // By last update, not gh's default of newest first: a PR open for months
+    // must still be found the day it merges.
+    ghPrs(repo, ["--state", "all", "--search", "sort:updated-desc", "--json", PAST_FIELDS, "--limit", String(PAST_LIMIT)]),
   ]);
-  return [...open, ...past.filter((p) => p.state !== "open")];
+  const over = past.filter((p) => p.state !== "open"), urls = new Set(over.map((p) => p.url));
+  return [...open.filter((p) => !urls.has(p.url)), ...over]; // one can merge between the two reads
 };
 
 // Jira's status for each key. A key Jira doesn't know is just left out.
@@ -70,12 +73,13 @@ async function jiraStatuses(keys) {
 // A checkout's branch and its GitHub repo; null for a folder that isn't one.
 async function checkout(cwd) {
   try {
-    const [branch, url] = await Promise.all([
+    const [branch, head, url] = await Promise.all([
       run("git", ["-C", cwd, "branch", "--show-current"], 5000),
+      run("git", ["-C", cwd, "rev-parse", "HEAD"], 5000),
       run("git", ["-C", cwd, "remote", "get-url", "origin"], 5000),
     ]);
     const repo = /[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\s*$/.exec(url)?.[1];
-    return branch.trim() && repo ? { branch: branch.trim(), repo } : null;
+    return branch.trim() && repo ? { branch: branch.trim(), head: head.trim(), repo } : null;
   } catch { return null; }
 }
 
@@ -87,9 +91,9 @@ export function boardReader({ getJson, folders, boss }) {
   const settledBranch = new Map(); // "repo branch" -> PRs of a branch too old for the PR list
 
   return async function readBoard(teams) {
-    const stale = [];
+    const stale = [], failed = new Set();
     const keep = async (name, read) => {
-      try { kept.set(name, await read()); } catch (e) { stale.push(`${name}: ${String(e.message ?? e)}`); }
+      try { kept.set(name, await read()); } catch (e) { failed.add(name); stale.push(`${name}: ${String(e.message ?? e)}`); }
       return kept.get(name) ?? [];
     };
     const queue = {}, branches = {};
@@ -110,7 +114,7 @@ export function boardReader({ getJson, folders, boss }) {
       if (p.state !== "open") return p;
       const id = `${p.url} ${p.head}`;
       if (p.conflict != null) mergeable.set(id, p.conflict);
-      return { ...p, conflict: p.conflict ?? mergeable.get(id) ?? null, unsure: p.conflict == null };
+      return { ...p, conflict: p.conflict ?? mergeable.get(id) ?? null, unsure: p.conflict == null && !failed.has(p.repo) }; // asking again won't help a source that is down
     });
 
     // A parked branch can be older than the newest PAST_LIMIT pull requests. Ask

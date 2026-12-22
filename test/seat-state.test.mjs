@@ -149,3 +149,10 @@ test("a prompt that is no longer on the screen doesn't stick", () => {
   assert.equal(seatState(disputedNode, { text: typing, command: "node" }).state, "running");
   assert.equal(seatState(disputedNode, null).state, "running"); // no screen to check: believe the daemon
 });
+
+test("agent text that reads like a prompt isn't one when the input box is back", () => {
+  const dismissed = ["● Do you want to ship this today?", "  1. Yes, 2. No", "────────────────────", "❯ ", "────────────────────", "  ? for shortcuts"].join("\n");
+  assert.equal(seatState(disputedNode, { text: dismissed, command: "node" }).state, "running");
+  const second = agentPrompt.replace("❯ 1. Yes", "  1. Yes").replace("  2. No", "❯ 2. No");
+  assert.equal(seatState(disputedNode, { text: second, command: "node" }).state, "needs_input");
+});

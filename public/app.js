@@ -629,7 +629,7 @@ canvas.addEventListener("mouseleave", () => { tip.hidden = true; overBoard = fal
 // editable.
 const boardEl = document.getElementById("board");
 const boardOpen = document.getElementById("board-open");
-const STAGES = [["building", "Building"], ["review", "In review"], ["ready", "Ready for you"], ["done", "Merged, last 7 days"]];
+const STAGES = [["building", "Building"], ["review", "In review"], ["ready", "Ready for you"], ["done", "Merged"]];
 const openCards = new Set();
 let showLoose = false;
 const allDone = new Set(); // teams whose merged column is shown in full

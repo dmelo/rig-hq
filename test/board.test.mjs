@@ -87,7 +87,7 @@ test("blockers say what they wait on, and closed ones drop off", () => {
 
 test("what waits on the boss is kept apart, and outlives the merge", () => {
   const queue = { red: [item("AB-1: web 7", { state: "blocked", blockedOn: "Sam: merged. Left: rotate the key" }),
-    item("AB-1: child", { state: "blocked", blockedOn: "external:ci-run-1" })] };
+    item("AB-1: child", { state: "blocked", blockedOn: "external:ci-run-1", tsCreated: hoursAgo(9) })] };
   const c = only({ queue, prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })] });
   assert.equal(c.waits[0].text, "rotate the key");
   assert.deepEqual(c.blockers, []);
@@ -148,4 +148,88 @@ test("config: fills defaults and refuses what it can't use", () => {
   assert.throws(() => parseConfig({ teams: { red: {} } }), /needs "issues"/);
   assert.throws(() => parseConfig({ teams: { red: { issues: "A", repos: ["--web"] } } }), /owner\/name/);
   assert.throws(() => parseConfig({ teams: { red: { issues: "A", url: "javascript:1" } } }), /http/);
+});
+
+// ---- cases found in review
+
+test("the lead's latest word on a PR wins", () => {
+  const ready = item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) });
+  const back = item("AB-1 not READY: found a bug in web#7", { tsCreated: hoursAgo(1) });
+  assert.equal(declared(pr(), [ready, back], "pm-lead"), null);
+  assert.equal(declared(pr(), [back, ready, item("AB-1 READY again: web#7 at abc1234", { tsCreated: hoursAgo(0.5) })], "pm-lead"), "ready");
+});
+
+test("a short commit of only digits still counts", () => {
+  assert.equal(declared(pr({ head: "1234567" + "a".repeat(33) }), [item("AB-1 READY: web#7 at 1234567")], "pm-lead"), "ready");
+});
+
+test("issues sharing a PR keep each other's blockers and READY reports", () => {
+  const prs = [pr({ title: "AB-1, AB-2: Add export" })];
+  const c = only({ prs, queue: { red: [item("AB-1: go"), item("AB-2: colour", { state: "blocked", blockedOn: "Sam: pick a colour", tsUpdated: hoursAgo(3) })] } });
+  assert.deepEqual([c.key, c.also, c.waits.map((w) => w.text)], ["AB-1", ["AB-2"], ["pick a colour"]]);
+  assert.equal(only({ prs, queue: { red: [item("AB-1: go"), item("AB-2 READY: web#7 at abc1234", { tsUpdated: hoursAgo(3) })] } }).stage, "ready");
+});
+
+test("only the latest run of a check counts", () => {
+  const run = (conclusion, startedAt, name = "ci") => ({ name, workflowName: "CI", conclusion, startedAt });
+  assert.equal(checksOf([run("CANCELLED", "2026-01-01T10:00:00Z"), run("SUCCESS", "2026-01-01T10:05:00Z")]), "passing");
+  assert.equal(checksOf([run("SUCCESS", "2026-01-01T10:00:00Z"), run("FAILURE", "2026-01-01T10:05:00Z")]), "failing");
+  assert.equal(checksOf([run("FAILURE", "2026-01-01T10:00:00Z"), run("SUCCESS", "2026-01-01T10:05:00Z", "lint")]), "failing");
+  assert.equal(checksOf([run("SUCCESS", "2026-01-01T10:00:00Z"), { name: "ci", workflowName: "CI", conclusion: "", status: "QUEUED", startedAt: "0001-01-01T00:00:00Z" }]), "pending");
+});
+
+test("work left in another branch keeps an issue building after one PR merges", () => {
+  const merged = (h) => [pr({ state: "merged", mergedAt: hoursAgo(h) })];
+  const branches = { red: [{ seat: "dev-api", repo: "acme/api", branch: "AB-1-part2" }] };
+  assert.equal(only({ branches, prs: merged(5) }).stage, "building");
+  assert.equal(only({ branches, prs: merged(24 * 8), queue: { red: [item("AB-1: part 2")] } }).stage, "building");
+});
+
+test("a blocker raised after the merge still shows", () => {
+  const queue = { red: [item("AB-1: release", { state: "blocked", blockedOn: "external:store-review", tsCreated: hoursAgo(2) }),
+    item("AB-1: old", { state: "blocked", blockedOn: "external:ci", tsCreated: hoursAgo(9) })] };
+  const c = only({ queue, prs: [pr({ state: "merged", mergedAt: hoursAgo(5) })] });
+  assert.deepEqual([c.stage, c.blockers.map((b) => b.text)], ["done", ["store-review"]]);
+});
+
+test("what is left for the boss outlives the week, until Jira says done", () => {
+  const o = { queue: { red: [item("AB-1: web 7", { state: "blocked", blockedOn: "Sam: rotate the key" })] }, prs: [pr({ state: "merged", mergedAt: hoursAgo(24 * 8) })] };
+  assert.equal(only(o).waits[0].text, "rotate the key");
+  assert.equal(board({ ...o, tracker: { "AB-1": { status: "Done", done: true, title: "x" } } })[0].issues.length, 0);
+});
+
+test("a blocker follows its item when that is handed on", () => {
+  const a = item("AB-1: schema", { state: "handed-off", destinationSession: "dev-api@red" });
+  const b = (state) => item("AB-1: schema", { state, handedOffFrom: a.qitemId, destinationSession: "dev-db@red" });
+  const web = item("AB-1: web", { state: "blocked", blockedOn: a.qitemId });
+  assert.equal(only({ prs: [pr()], queue: { red: [web, a, b("in-progress")] } }).blockers[0]?.text, "waiting on dev-db: AB-1: schema");
+  assert.deepEqual(only({ prs: [pr()], queue: { red: [web, a, b("done")] } }).blockers, []);
+});
+
+test("only a wait addressed to the boss is the boss's", () => {
+  const waits = (blockedOn, boss) => only({ boss, prs: [pr()], queue: { red: [item("AB-1: web", { state: "blocked", blockedOn })] } }).waits.length;
+  assert.equal(waits("dev-ml: will ping you with the schema", "You"), 0);
+  assert.equal(waits("vendor reply; Sam already asked", "Sam"), 0);
+  assert.equal(waits("Samuel: schema", "Sam"), 0);
+  for (const on of ["Sam: pick", "Sam (AB-1): pick", "Sam to pick", "Sam's call", "external:sam-decision", "external:human", "reported; waiting on Sam: merge"]) assert.equal(waits(on, "Sam"), 1, on);
+  assert.equal(waits("José: pick", "José"), 1);
+});
+
+test("a pattern with groups works", () => {
+  assert.deepEqual(leadingKeys("AB-1/2: both", "(AB|CD)-\\d+"), ["AB-1", "AB-2"]);
+});
+
+test("a PR with no team links to the tracker its key belongs to", () => {
+  const blue = { ...team("blue"), issues: "CD-\\d+", url: "https://blue.example/{key}" };
+  const b = deriveBoard({ teams: [team(), blue], queue: {}, branches: {}, boss: "Sam", now: NOW, prs: [pr({ title: "CD-5: y", branch: "CD-5" })] });
+  assert.deepEqual([b.at(-1).issues[0].url, b.at(-1).issues[0].title], ["https://blue.example/CD-5", "y"]);
+});
+
+test("a PR closed without merging isn't work, unless the branch moved on", () => {
+  const prs = [pr({ state: "closed" })];
+  const on = (head) => ({ prs, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "AB-1", head }] } });
+  assert.equal(board(on(HEAD))[0].issues.length, 0);
+  assert.equal(only(on("9".repeat(40))).stage, "building");
+  assert.equal(board({ prs, queue: { red: [item("AB-1: dropped")] } })[0].issues.length, 0);
+  assert.equal(only({ prs, queue: { red: [item("AB-1: redo", { state: "in-progress" })] } }).stage, "building");
 });

@@ -255,9 +255,9 @@ async function readAsks() {
 // Which issues each team has in flight (rules in board.mjs, reads in
 // board-source.mjs), read every BOARD_MS while a page is open. The config is
 // read each time, so an edit shows up without a restart.
-const BOARD_MS = 120000, BOARD_RETRY_MS = 15000;
+const BOARD_MS = 120000, BOARD_RETRY_MS = 15000, BOARD_RETRIES = 3;
 let board = null; // null: no config, no board
-let boardBusy = false, boardAt = 0;
+let boardBusy = false, boardAt = 0, boardRetry = null, boardRetries = 0;
 const readBoard = boardReader({
   getJson, boss: BOSS,
   folders: () => Object.fromEntries(state.rigs.map((r) => [r.name,
@@ -270,7 +270,10 @@ async function refreshBoard() {
   try {
     const teams = await readConfig();
     board = teams && await readBoard(teams);
-    if (board?.unsure) setTimeout(() => { if (watching()) refreshBoard(); }, BOARD_RETRY_MS);
+    // GitHub is still working out conflicts: ask again soon, a few times.
+    boardRetries = board?.unsure ? boardRetries + 1 : 0;
+    clearTimeout(boardRetry);
+    if (boardRetries > 0 && boardRetries <= BOARD_RETRIES) boardRetry = setTimeout(() => { if (watching()) refreshBoard(); }, BOARD_RETRY_MS);
   } catch (e) {
     board = { teams: board?.teams ?? [], updatedAt: board?.updatedAt ?? null, stale: [], error: `${CONFIG_PATH}: ${String(e.message ?? e)}` };
   } finally { boardBusy = false; }

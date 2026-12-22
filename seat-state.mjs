@@ -82,6 +82,16 @@ export function screenVerdict(text, command) {
   return "unknown";
 }
 
+// A choice is waiting on this screen: a numbered list with the cursor on one of
+// its options, and no input box after it. Stricter than screenVerdict's
+// "dialog", which an agent's own words ("Do you want to…") can match.
+function choiceUp({ text, command }) {
+  if (command && SHELLS.has(command)) return false;
+  const lines = String(text ?? "").replace(/\s+$/, "").split("\n").slice(-20);
+  const at = lines.findLastIndex((l, i) => /^\s*[❯›]\s*\d+\.\s/.test(l) && !(i > 0 && RULE.test(lines[i - 1])));
+  return at >= 0 && !lines.some((l, i) => i > at && /^\s*[❯›](\s|$)/.test(l));
+}
+
 const SCREEN_REASON = { shell: "back at a shell", dialog: "waiting on a prompt", error: "stopped on an error" };
 
 // The seat's own state, before any daemon flag: working, idle or waiting for a person.
@@ -106,7 +116,7 @@ function liveState(node) {
 // { text, command } read from the seat's pane (only needed when needsScreen says so).
 export function seatState(node, screen = null) {
   let { state, reason, disputed } = liveState(node);
-  if (disputed && screen && screenVerdict(screen.text, screen.command) === "dialog") { state = "needs_input"; reason = disputed; }
+  if (disputed && screen && choiceUp(screen)) { state = "needs_input"; reason = disputed; }
   const f = seatFlag(node);
   if (!f) return { state, reason, unverified: null };
   if (state === "needs_input") return { state, reason: reason ?? f.flag, unverified: null };
