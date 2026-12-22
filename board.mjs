@@ -9,6 +9,11 @@
 // If the team's issues are in Jira, its status is read too: it can take an issue
 // off the board (done, nothing open) but never says how far along the work is.
 //
+// A team without an issue tracker (`prs` below) has a card per pull request
+// instead: the open ones it is working on, and those merged lately. An item is
+// then about the PRs its summary starts with ("web#7: …"), a draft is "building",
+// and so is a seat's branch that has no PR yet.
+//
 // This file is the rules only (no I/O), so they can be tested; board-source.mjs
 // does the reading.
 //
@@ -51,6 +56,33 @@ export function leadingKeys(summary, pattern) {
   return [...new Set(keys)];
 }
 
+// A PR's key is its repo and number, "my-web#7"; people also write "web#7".
+const prKey = (pr) => `${short(pr.repo)}#${pr.number}`;
+const lastPart = (repo) => short(repo).split("-").at(-1);
+const namesOf = (repos) => new Map([
+  ...repos.filter((r) => repos.every((o) => o === r || lastPart(o).toLowerCase() !== lastPart(r).toLowerCase())).map((r) => [lastPart(r).toLowerCase(), r]),
+  ...repos.map((r) => [short(r).toLowerCase(), r]),
+]);
+export const prPattern = (repos) => `(?<![\\w-])(?:${[...namesOf(repos).keys()].map(escape).join("|")})#\\d+`;
+
+// The PRs a summary is about: like leadingKeys, but in a list the repo is named
+// once ("web#7, #8"), each may have its commit in brackets, and one that comes
+// "after" is what the work waits for, not what it is about.
+function leadingPrs(summary, repos) {
+  const text = String(summary ?? "").replace(/\s*\(\s*[0-9a-f]{7,40}\s*\)/g, ""), names = namesOf(repos);
+  const ref = `(?<![\\w-])(?<name>${[...names.keys()].map(escape).join("|")})#(?<num>\\d+)(?!\\w)`;
+  const m = [...text.matchAll(new RegExp(ref, "gi"))].find((m) => !/\b(?:after|since|once|from|on|on top of)\s+$/i.test(text.slice(0, m.index)));
+  if (!m || m.index > LEAD_IN) return [];
+  const next = new RegExp(`^\\s*(?:(?:[+,&/]|and\\b|then\\b)\\s*)+(?:${ref}|(?:#|(?<=/))(?<also>\\d+)(?!\\w))`, "i");
+  let name = m.groups.name, rest = text.slice(m.index + m[0].length);
+  const key = (num) => `${short(names.get(name.toLowerCase()))}#${num}`, keys = [key(m.groups.num)];
+  for (let n; (n = next.exec(rest)); rest = rest.slice(n[0].length)) {
+    name = n.groups.name ?? name;
+    keys.push(key(n.groups.num ?? n.groups.also));
+  }
+  return [...new Set(keys)];
+}
+
 const keysIn = (text, pattern) => [...new Set(String(text ?? "").match(new RegExp(whole(pattern), "g")) ?? [])];
 
 // A branch often has its key in lower case. That can only be told from a word
@@ -83,7 +115,7 @@ const refTo = (pr) => {
 };
 const COMMIT = /\b[0-9a-f]{7,40}\b/g;
 const FOLLOWS = /^\s*(?:$|[:,.;@!–—-]|(?:at|again|to merge|to test|urgent)\b)/i; // what may come after a report's READY
-const LINKS = /(?:\s|@|\b(?:at|is|are|now)\b|\b[0-9a-f]{7,40}\b)+$/; // between a PR and its READY
+const LINKS = /(?:\s|@|\b(?:at|is|are|now|(?:BOTH|[Bb]oth)(?: reviewers)?)\b|\b[0-9a-f]{7,40}\b)+$/; // between a PR and its READY
 const DOUBT = /\b(?:not|never|no longer|needs?|missing|pending|wait\w*|until|once|when|if|after|assuming|provided|unless|but|except|still|block\w*|fail\w*|hold)\b|n['’]t\b|\?/i;
 const TAKES_BACK = "withdraw(?:s|n|ing)?|withdrew|retract(?:s|ed|ing)?|revok(?:e|es|ed|ing)";
 const NOT_READY = new RegExp(`\\b(?:not|never|no longer|almost|nearly|${TAKES_BACK}|hold)\\b|n['’]t\\b`, "i");
@@ -94,7 +126,7 @@ const CONDITION = /^\(\s*(?:after|assuming|provided|once|when|if|until|unless|pe
 const IF_FIRST = /\b(?:once|when|if|until|unless|after|pending|assuming|provided)\b/i;
 // A sentence of its own that tells the reader to wait with it.
 const HOLD = /^\s*(?:please\s+)?(?:hold|wait|blocked|needs?)\b/i;
-const MERGE_IF = /^\s*(?:please\s+)?(?:only (?:merge|after)|merge (?:only|after|once|when|if))\b/i;
+const MERGE_IF = /^\s*(?:please\s+)?(?:only (?:merge|after)|merges? (?:only|after|once|when|if))\b/i;
 // Remarks in brackets are left out, unless they take the READY back.
 const clauses = (text) => text.replace(/\([^()]*\)/g, (r) => (SURELY_NOT.test(r) || CONDITION.test(r) ? " but not ready " : " ")).split(/[;\n]|\.(?=\s|$)/);
 
@@ -129,7 +161,7 @@ function takenBack(i, pr, siblings, sure) {
   // after api 3" isn't about api 3, but about what this item reports.
   const reported = sure && covers(i.summary ?? "", pr, siblings);
   return clauses(i.summary ?? "").some((c) => (reported && MERGE_IF.test(c))
-      || ((no(c) || (reported && HOLD.test(c))) && (about(c) || !others.some((o) => o.test(c)))))
+      || ((no(c) || (sure && /\bfix first\b/i.test(c)) || (reported && HOLD.test(c))) && (about(c) || !(/#\d/.test(c) || others.some((o) => o.test(c))))))
     || clauses(String(i.body ?? "")).some((c) => no(c) && about(c));
 }
 
@@ -221,7 +253,9 @@ function blockersOf(items, all, boss, pattern) {
     const lost = target && !OPEN_STATES.has(target.state) && target.state !== "handed-off";
     const who = target && seatOf(target.destinationSession);
     const asked = target && !lost && isBoss(target.destinationSession);
-    const text = asked ? stripKey(target.summary, pattern) || target.summary || "" : lost ? `${who}'s part ${target.state === "failed" ? "" : "was "}${target.state}: ${target.summary ?? ""}` : target ? `waiting on ${who}: ${target.summary ?? ""}`
+    // "external:sam-decision" says who, not what: that is in the item itself.
+    const only = !target && /^external:[\w-]+$/.test(on) && you.test(on) && (stripKey(i.summary, pattern) || i.summary);
+    const text = only ? only : asked ? stripKey(target.summary, pattern) || target.summary || "" : lost ? `${who}'s part ${target.state === "failed" ? "" : "was "}${target.state}: ${target.summary ?? ""}` : target ? `waiting on ${who}: ${target.summary ?? ""}`
       : QITEM.test(on) ? "waiting on another queue item" : on.replace(/^external:/, "") || i.summary || "no reason given";
     const forYou = asked || (!target && you.test(on));
     return { you: forYou, on: target ? null : on, text: (forYou ? whatIsLeft(text, boss) : text).trim().slice(0, 300), from: seatOf(i.destinationSession), since: i.waiting?.lastMeaningfulChange?.at ?? i.tsUpdated ?? i.tsCreated ?? null };
@@ -236,28 +270,51 @@ const stripKey = (text, pattern) => String(text ?? "")
 const titled = (i) => (String(i.summary ?? "").trim() ? i
   : { ...i, summary: (String(i.body ?? "").split("\n").find((l) => l.trim()) ?? "").replace(/^\s*#+\s+/, "").trim().slice(0, 300) });
 
-// teams:    [{ rig, issues: "CS-\\d+", url: "https://…/{key}" | null, lead, repos: ["owner/name"] }]
+// A branch whose PR merged, or was closed and not touched since, is only where a
+// seat was left. Any other one is work that has no PR yet.
+function isWork(b, prs) {
+  const own = prs.filter((p) => p.repo === b.repo && p.branch === b.branch);
+  const mergedAt = Math.max(0, ...own.filter((p) => p.state === "merged").map((p) => time(p.mergedAt)));
+  if (mergedAt) return b.unmerged === true && time(b.committedAt) > mergedAt; // it went on after the merge
+  return !own.some((p) => p.state === "closed" && (!b.head || p.head === b.head));
+}
+
+// teams:    [{ rig, issues: "CS-\\d+", url: "https://…/{key}" | null, lead, repos: ["owner/name"], prs }]
+//           prs: true when its cards are pull requests; issues is then prPattern(repos)
 // queue:    { rig: [queue item] }
 // others:   queue items from elsewhere that these wait on (see missingItems)
 // branches: { rig: [{ seat, repo, branch, head, committedAt, unmerged }] }; unmerged: head isn't on the main branch
-// prs:      [{ repo, number, url, title, branch, head, state: "open"|"merged"|"closed",
+// prs:      [{ repo, number, url, title, branch, base, head, state: "open"|"merged"|"closed",
 //              draft, checks: "passing"|"failing"|"pending"|null, updatedAt, mergedAt,
 //              conflict: true|false|null (GitHub hasn't worked it out yet) }]
 // tracker:  { key: { status, done, title } }, for the issues Jira answered about
 export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, others = [], now = Date.now() }) {
   queue = Object.fromEntries(Object.entries(queue).map(([rig, items]) => [rig, items.map(titled)]));
+  // The PRs that are cards themselves, and the cards of branches with no PR.
+  const ownCard = new Map(teams.filter((t) => t.prs).flatMap((t) => prs.filter((p) => t.repos.includes(p.repo)).map((p) => [prKey(p), p])));
+  const branchCards = new Set();
+
   // 1. What each team says about each issue.
   const mine = new Map(teams.map((t) => {
     const issues = new Map();
     const at = (key) => issues.get(key) ?? issues.set(key, { items: [], branches: [] }).get(key);
+    if (t.prs) {
+      for (const i of queue[t.rig] ?? []) for (const k of leadingPrs(i.summary, t.repos)) if (ownCard.has(k)) at(k).items.push(i);
+      for (const b of branches[t.rig] ?? []) {
+        const open = prs.find((p) => p.state === "open" && p.repo === b.repo && p.branch === b.branch);
+        if (open) at(prKey(open)).branches.push(b);
+        else if (!/^(?:main|master)$/.test(b.branch) && b.unmerged !== false && isWork(b, prs)) { branchCards.add(b.branch); at(b.branch).branches.push(b); }
+      }
+      return [t.rig, issues];
+    }
     for (const i of queue[t.rig] ?? []) for (const k of leadingKeys(i.summary, t.issues)) at(k).items.push(i);
     for (const b of branches[t.rig] ?? []) for (const k of branchKeys(b.branch, t.issues)) at(k).branches.push(b);
     return [t.rig, issues];
   }));
 
-  const prsOf = new Map(); // key -> PRs
+  const prsOf = new Map([...ownCard].map(([k, p]) => [k, [p]])); // key -> PRs
   for (const t of teams) for (const pr of prs) {
-    if (!t.repos.includes(pr.repo)) continue;
+    if (t.prs || !t.repos.includes(pr.repo)) continue;
     // Like a summary, a title is about the keys it starts with; a later one is
     // context, unless there is nothing else to go by.
     const keys = [...new Set([...branchKeys(pr.branch, t.issues), ...leadingKeys(pr.title, t.issues)])];
@@ -278,8 +335,8 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     if (!owner.has(key) || beats(score, owner.get(key).score)) owner.set(key, { rig: t.rig, score });
   }
   // An issue nobody mentions, on a PR some team is working on, is that team's too.
-  for (const [k, list] of prsOf) if (!owner.has(k)) {
-    const with_ = [...owner].find(([o]) => prsOf.get(o)?.some((p) => p.state === "open" && list.includes(p)));
+  for (const [k, list] of prsOf) if (!owner.has(k) && !ownCard.has(k)) {
+    const with_ = [...owner].find(([o]) => !ownCard.has(o) && prsOf.get(o)?.some((p) => p.state === "open" && list.includes(p)));
     if (with_) owner.set(k, { rig: with_[1].rig, score: [0, 0, 0] });
   }
 
@@ -323,24 +380,22 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     // A wait written before the merge was usually for the merge itself.
     const waits = queueBlocks.filter((b) => b.you && (open.length || time(b.since) > lastMerge));
 
-    // A branch whose PR merged, or was closed and not touched since, is only
-    // where a seat was left. Any other one is work that has no PR yet.
-    const working = e.branches.some((b) => {
-      const own = all.filter((p) => p.repo === b.repo && p.branch === b.branch);
-      const mergedAt = Math.max(0, ...own.filter((p) => p.state === "merged").map((p) => time(p.mergedAt)));
-      if (mergedAt) return b.unmerged === true && time(b.committedAt) > mergedAt; // it went on after the merge
-      return !own.some((p) => p.state === "closed" && (!b.head || p.head === b.head));
-    });
+    // A PR that is its own card: once merged or closed it isn't taken up again, and
+    // an open one is only of interest while the team is on it.
+    const isPr = ownCard.has(key);
+    if (isPr && (closed.length || (open.length && !e.branches.length && now - lastItem > OWNER_DAYS * DAY && !items.some((i) => OPEN_STATES.has(i.state))))) return null;
+
+    const working = !isPr && e.branches.some((b) => isWork(b, all));
     const recent = items.some((i) => OPEN_STATES.has(i.state)) || (!closed.length && now - lastItem < RECENT_DAYS * DAY);
 
     // Taken up again: work given out, or stuck, since the last merge (not its last steps).
     const old = now - lastMerge > DONE_DAYS * DAY;
-    const again = merged.length > 0 && (items.some((i) => (i.state === "pending" || i.state === "in-progress") && time(i.tsCreated) > lastMerge
+    const again = !isPr && merged.length > 0 && (items.some((i) => (i.state === "pending" || i.state === "in-progress") && time(i.tsCreated) > lastMerge
         && !leads.includes(i.destinationSession) && !isPerson(i.destinationSession, boss))
       || (old && queueBlocks.some((b) => !b.you && time(b.since) > lastMerge)));
 
     let stage;
-    if (open.length) stage = "review";
+    if (open.length) stage = isPr && open[0].draft ? "building" : "review";
     else if (jira?.done && old) return null; // finished, maybe somewhere this board doesn't look
     else if ((working || again) && !jira?.done) stage = "building";
     else if (merged.length) {
@@ -349,14 +404,17 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     } else if (recent) stage = "building";
     else return null;
 
-    const reports = new Map(open.map((p) => [p, report(p, e.items, leads, all)]));
+    // The other PRs its reports may be about.
+    const siblings = isPr ? [...new Set([...all, ...e.items.flatMap((i) => leadingPrs(i.summary, t.repos)).map((k) => ownCard.get(k)).filter(Boolean)])] : all;
+    const reports = new Map(open.map((p) => [p, report(p, e.items, leads, siblings)]));
     const readyAt = open.length ? Math.min(...[...reports.values()].map((r) => r.at)) : 0;
     const shown = [...open, ...merged, ...(open.length || merged.length ? [] : closed)].map((p) => ({
       repo: short(p.repo), number: p.number, url: p.url, title: p.title, state: p.state, draft: p.draft,
       checks: p.checks, conflict: p.conflict, mergedAt: p.mergedAt,
       declared: reports.get(p)?.state ?? null,
     }));
-    const problems = open.flatMap(prProblems);
+    const below = open.flatMap((p) => prs.filter((o) => o.state === "open" && o.repo === p.repo && o.branch === p.base && !all.includes(o)));
+    const problems = [...open.flatMap(prProblems), ...[...new Set(below)].map((o) => `stacked on ${prKey(o)}, which isn't merged`)];
     const readyCount = shown.filter((p) => p.declared === "ready").length;
     if (stage === "review" && readyCount === open.length && !problems.length && !open.some((p) => p.draft || p.conflict == null || p.checks === "pending")
       && !queueBlocks.some((b) => !b.you && time(b.since) > readyAt)) stage = "ready"; // a blocker raised since holds it back
@@ -370,7 +428,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     const lastAt = Math.max(lastItem, lastMerge, ...e.branches.map((b) => time(b.committedAt)), ...open.map((p) => time(p.updatedAt)));
     const latest = items[0];
     return {
-      key, also, stage, url: t.url ? t.url.replace("{key}", () => encodeURIComponent(key.replace(/^#/, ""))) : null, jira,
+      key, also, stage, url: t.prs ? all[0]?.url ?? null : t.url ? t.url.replace("{key}", () => encodeURIComponent(key.replace(/^#/, ""))) : null, jira,
       title: tracker[key]?.title || stripKey(shown[0]?.title, t.issues) || stripKey(latest?.summary, t.issues) || null,
       prs: shown, ready: { of: open.length, count: readyCount },
       blockers, waits: waits.map((b) => ({ ...b, sinceReady: stage === "ready" && time(b.since) > readyAt })),
@@ -384,14 +442,17 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
 
   const byRecency = (a, b) => time(b.lastAt) - time(a.lastAt);
   const cards = (t, keys) => groups(keys).map((ks) => card(t, ks)).filter(Boolean);
-  const out = teams.map((t) => ({
-    rig: t.rig,
-    issues: cards(t, [...owner].filter(([, o]) => o.rig === t.rig).map(([k]) => k)).sort(byRecency),
-  }));
+  const out = teams.map((t) => {
+    const issues = cards(t, [...owner].filter(([, o]) => o.rig === t.rig).map(([k]) => k)).sort(byRecency);
+    if (!t.prs) return { rig: t.rig, issues };
+    // Open PRs nobody is on (old ones, dependency bots) are only counted.
+    const open = [...ownCard].filter(([k, p]) => p.state === "open" && t.repos.includes(p.repo) && (owner.get(k)?.rig ?? t.rig) === t.rig);
+    return { rig: t.rig, prs: true, issues, notShown: open.filter(([k]) => !issues.some((c) => c.key === k)).length };
+  });
 
   // Open PRs with a key no team has mentioned: shown, so they aren't lost.
-  const loose = [...prsOf].filter(([k, list]) => !owner.has(k) && list.some((p) => p.state === "open")).map(([k]) => k);
-  const teamFor = (k) => teams.find((t) => prsOf.get(k).some((p) => t.repos.includes(p.repo)) && new RegExp(`^(?:${t.issues})$`).test(k));
+  const loose = [...prsOf].filter(([k, list]) => !owner.has(k) && !ownCard.has(k) && list.some((p) => p.state === "open")).map(([k]) => k);
+  const teamFor = (k) => teams.find((t) => !t.prs && prsOf.get(k).some((p) => t.repos.includes(p.repo)) && new RegExp(`^(?:${t.issues})$`).test(k));
   const unowned = teams.flatMap((t) => cards(t, loose.filter((k) => teamFor(k) === t))).sort(byRecency);
   if (unowned.length) out.push({ rig: null, issues: unowned });
   return out;

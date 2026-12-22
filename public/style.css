@@ -89,6 +89,7 @@ li .what { color: var(--muted); display: block; margin-top: 2px; overflow-wrap: 
 #board .grid > div:first-child, #board h3 { position: sticky; top: 0; z-index: 1; background: var(--bg); }
 #board h3 { margin: 0; padding: 10px 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
 #board h4 { margin: 0; padding: 12px 6px 0 8px; font-size: 13px; border-top: 1px solid var(--line); border-left: 3px solid var(--team); overflow-wrap: anywhere; }
+#board h4 small { display: block; margin-top: 4px; font-size: 11px; font-weight: 400; color: var(--muted); }
 #board section { border-top: 1px solid var(--line); padding: 10px 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 #board article { background: var(--panel); border: 1px solid var(--line); padding: 7px 9px; cursor: pointer; overflow-wrap: anywhere; font-size: 12px; }
 #board article:hover, #board article:focus-visible { border-color: var(--accent); outline: none; }

@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { checksOf, deriveBoard, unclearChecks, missingItems } from "./board.mjs";
+import { checksOf, deriveBoard, missingItems, prPattern, unclearChecks } from "./board.mjs";
 
 export const CONFIG_PATH = process.env.RIG_HQ_BOARD
   || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "rig-hq", "board.json");
@@ -30,17 +30,28 @@ export async function readConfig(path = CONFIG_PATH) {
 
 export function parseConfig(raw) {
   const teams = Object.entries(raw?.teams ?? {}).map(([rig, t]) => {
-    if (typeof t?.issues !== "string" || !t.issues) throw new Error(`board config: ${rig} needs "issues", a pattern for its issue keys`);
-    new RegExp(t.issues); // throws on a bad pattern
+    const prs = t != null && t.issues == null; // no issue tracker: its cards are its pull requests
+    if (!prs && (typeof t?.issues !== "string" || !t.issues)) throw new Error(`board config: ${rig}'s "issues" must be a pattern for its issue keys`);
+    if (!prs) new RegExp(t.issues); // throws on a bad pattern
     const repos = t.repos ?? [];
     if (!Array.isArray(repos) || repos.some((r) => !/^[\w.-]+\/[\w.-]+$/.test(r))) throw new Error(`board config: ${rig}'s "repos" must be a list of "owner/name"`);
     if (t.url != null && !/^https?:\/\//.test(t.url)) throw new Error(`board config: ${rig}'s "url" must start with http:// or https://`);
-    const issues = t.issues.replace(/^\^/, "").replace(/(?<!\\)\$$/, ""); // keys are looked for inside longer texts
-    return { rig, issues, url: t.url ?? null, lead: String(t.lead ?? "pm-lead").split("@")[0], repos, jira: t.jira === true };
+    if (prs && !repos.length) throw new Error(`board config: ${rig} needs "issues", a pattern for its issue keys, or "repos", whose pull requests are then its cards`);
+    const issues = prs ? null : t.issues.replace(/^\^/, "").replace(/(?<!\\)\$$/, ""); // keys are looked for inside longer texts
+    return { rig, issues, url: t.url ?? null, lead: String(t.lead ?? "pm-lead").split("@")[0], repos, jira: !prs && t.jira === true, ...(prs && { prs }) };
   });
   // One spelling per repo: GitHub takes any capitals.
   const spelled = new Map();
   for (const t of teams) t.repos = [...new Set(t.repos.map((r) => { const k = r.toLowerCase(); if (!spelled.has(k)) spelled.set(k, r); return spelled.get(k); }))];
+  const repoOf = new Map(); // a PR's card is called "web#7"
+  for (const t of teams.filter((t) => t.prs)) {
+    for (const r of t.repos) {
+      const name = r.split("/")[1].toLowerCase(), other = repoOf.get(name) ?? r;
+      if (other !== r) throw new Error(`board config: ${other} and ${r} are both called ${name}, so their pull requests can't be told apart`);
+      repoOf.set(name, r);
+    }
+    t.issues = prPattern(t.repos);
+  }
   if (!teams.length) throw new Error("board config: no teams");
   // "#12" says nothing about whose 12 it is.
   const bare = teams.filter((t) => new RegExp(`^(?:${t.issues})$`).test("#1") || new RegExp(`^(?:${t.issues})$`).test("1"));
@@ -51,11 +62,11 @@ export function parseConfig(raw) {
 
 // Checks and mergeability are costly for GitHub to answer, and only matter
 // while a PR is open.
-const PAST_FIELDS = "number,url,title,headRefName,headRefOid,state,isDraft,updatedAt,mergedAt";
+const PAST_FIELDS = "number,url,title,headRefName,headRefOid,state,isDraft,updatedAt,mergedAt,baseRefName";
 const OPEN_FIELDS = `${PAST_FIELDS},mergeable,statusCheckRollup`;
 const named = (repo, repos) => repos.find((r) => r.toLowerCase() === repo?.toLowerCase());
 const toPr = (repo) => (p) => ({
-  repo, number: p.number, url: p.url, title: p.title, branch: p.headRefName, head: p.headRefOid,
+  repo, number: p.number, url: p.url, title: p.title, branch: p.headRefName, base: p.baseRefName, head: p.headRefOid,
   state: p.state.toLowerCase(), draft: p.isDraft, checks: p.checks !== undefined ? p.checks : checksOf(p.statusCheckRollup),
   conflict: { CONFLICTING: true, MERGEABLE: false }[p.mergeable] ?? null, updatedAt: p.updatedAt, mergedAt: p.mergedAt,
 });
@@ -185,7 +196,7 @@ export function boardReader({ getJson, folders, boss }) {
 
     // A parked branch can be older than the newest PAST_LIMIT pull requests. Ask
     // for its own, or an issue merged long ago would look like one being built.
-    const missing = teams.flatMap((t) => branches[t.rig].filter((b) => new RegExp(t.issues, "i").test(b.branch)))
+    const missing = teams.flatMap((t) => branches[t.rig].filter((b) => (t.prs ? !/^(?:main|master)$/.test(b.branch) : new RegExp(t.issues, "i").test(b.branch))))
       .filter((b) => !prs.some((p) => p.repo === b.repo && p.branch === b.branch));
     const extra = new Map();
     await Promise.all(missing.map(async ({ repo, branch }) => {
@@ -210,7 +221,7 @@ export function boardReader({ getJson, folders, boss }) {
 
     // An issue with no PR may have merged longer ago than the lists go: ask once,
     // and again after a while.
-    const bare = result.flatMap((t) => (t.rig ? t.issues.filter((c) => !c.prs.length).flatMap((c) => [c.key, ...c.also]) : [])).filter((k) => /^[\w-]+$/.test(k));
+    const bare = result.flatMap((t) => (t.rig && !t.prs ? t.issues.filter((c) => !c.prs.length).flatMap((c) => [c.key, ...c.also]) : [])).filter((k) => /^[\w-]+$/.test(k));
     const ask = bare.filter((k) => !(Date.now() - searched.get(k)?.at < SEARCH_AGAIN_MS)).slice(0, 20);
     if (ask.length && repos.length) await keep("GitHub search", async () => {
       for (const [k, list] of await mergedFor(ask, repos)) searched.set(k, { at: Date.now(), prs: list });
