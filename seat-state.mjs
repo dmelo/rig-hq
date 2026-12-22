@@ -14,6 +14,9 @@
 //     seats don't yet (their hooks are on trial), and the daemon then counts a
 //     live PermissionRequest. The seat list doesn't expose that trust, so it's
 //     mirrored by runtime. This always shows as "needs you".
+//     The trusted "no" can be wrong: a permission prompt from a background
+//     agent inside a Claude seat leaves the seat "working" (0.7.32). So when the
+//     raw state says a prompt is up, the seat's screen settles it.
 //
 //   - The daemon flagged the seat: held, attention required, startup failed,
 //     or an error. A hold always shows as "needs you". The other flags often
@@ -94,13 +97,16 @@ function liveState(node) {
   // daemon has no trusted "no" either, and falls back to the raw hook for every runtime.
   const trustedNo = node.activityState != null && TRUSTED_NEEDS_INPUT.has(node.runtime);
   if (count === 0 && rawNeeds && !trustedNo) { state = "needs_input"; reason = raw.reason ?? "prompt"; }
-  return { state, reason };
+  // Set when the raw state sees a prompt the trusted "no" denies.
+  const disputed = count === 0 && rawNeeds && trustedNo ? raw.reason ?? "prompt" : null;
+  return { state, reason, disputed };
 }
 
 // node: one entry of the daemon's seat list. screen: null, or
 // { text, command } read from the seat's pane (only needed when needsScreen says so).
 export function seatState(node, screen = null) {
-  const { state, reason } = liveState(node);
+  let { state, reason, disputed } = liveState(node);
+  if (disputed && screen && screenVerdict(screen.text, screen.command) === "dialog") { state = "needs_input"; reason = disputed; }
   const f = seatFlag(node);
   if (!f) return { state, reason, unverified: null };
   if (state === "needs_input") return { state, reason: reason ?? f.flag, unverified: null };
@@ -111,9 +117,10 @@ export function seatState(node, screen = null) {
   return { state: "needs_input", reason: SCREEN_REASON[seen] ? `${f.flag}; ${SCREEN_REASON[seen]}` : f.flag, unverified: null };
 }
 
-// Whether seatState needs this seat's screen to decide: flagged (not held),
-// not waiting for a person, and no fresh hook to vouch for it.
+// Whether seatState needs this seat's screen to decide: the daemon's two
+// signals disagree about a prompt, or it is flagged (not held), not waiting for
+// a person, and no fresh hook vouches for it.
 export function needsScreen(node) {
-  const f = seatFlag(node);
-  return f != null && !f.hard && !hookAlive(node) && liveState(node).state !== "needs_input";
+  const f = seatFlag(node), live = liveState(node);
+  return live.disputed != null || (f != null && !f.hard && !hookAlive(node) && live.state !== "needs_input");
 }
