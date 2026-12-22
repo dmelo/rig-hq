@@ -5,10 +5,7 @@
 "use strict";
 
 const P = 3; // css pixels per pixel-art unit
-const WALL = 11, SIDE = 2, CORR = 18, SPINE = 18; // wall depth, wall thickness, hallway widths
-const DW = 28, AISLE = 12, PAIR_H = 44, PAIR_GAP = 16; // desk grid
-const BOSS_W = 184, BOSS_H = 124, SLOT = 16;
-const TABLE_DX = 42, TABLE_DY = 36;
+const SLOT = 16; // between people queuing in the boss's office; room sizes are in layout.js
 const WALK = 55; // units per second
 const COFFEE_GRACE_MS = 15e3; // idle this long before heading for coffee, so quick wake-ups don't bounce
 const TALK_MS = 2400, BUBBLE_MS = 7000;
@@ -29,7 +26,7 @@ const idleSince = new Map(); // session -> ms when it went idle (0 = already idl
 const talks = []; // flying envelopes and speech bubbles
 const effects = []; // short bubbles over a seat: "✓ done", "got it"
 const VISIT_MS = 15000; // how long a seat stays at another seat's desk after answering its prompt
-let rooms = [], bands = [], boss = null, coffee = null, worldW = 0, worldH = 0, flash = null;
+let rooms = [], bands = [], boss = null, coffee = null, worldW = 0, worldH = 0, spineEnd = 0, flash = null;
 
 // ------------------------------------------------------------------ colours
 
@@ -46,62 +43,19 @@ const shade = (col, f) => {
 
 // ------------------------------------------------------------------- layout
 
-function rigRoom(rig) {
-  const n = Math.max(1, rig.seats.length);
-  const cols = Math.min(4, Math.max(1, Math.ceil(n / 2)));
-  const pairs = Math.ceil(n / (cols * 2));
-  return { kind: "rig", rig, cols, pairs, w: SIDE * 2 + AISLE + cols * DW + 12, h: WALL + 4 + pairs * PAIR_H + (pairs - 1) * PAIR_GAP + 10 + SIDE };
-}
-
-function coffeeRoom(seatCount) {
-  const tables = Math.max(2, Math.ceil(seatCount / 4));
-  const tcols = 4, trows = Math.ceil(tables / tcols);
-  return { kind: "coffee", tcols, trows, tables, w: SIDE * 2 + AISLE + tcols * TABLE_DX + 8, h: WALL + 20 + trows * TABLE_DY + 8 + SIDE };
-}
-
-// Packs rooms into bands: a row above a hallway, a row below it.
-function pack(list, avail) {
-  const bands = [];
-  let band = null;
-  for (const r of list) {
-    if (!band) bands.push((band = { top: [], bottom: [], topW: SPINE, botW: SPINE }));
-    if (band.topW + r.w <= avail || !band.top.length) { band.top.push(r); band.topW += r.w; }
-    else if (band.botW + r.w <= avail || !band.bottom.length) { band.bottom.push(r); band.botW += r.w; }
-    else { bands.push((band = { top: [r], bottom: [], topW: SPINE + r.w, botW: SPINE })); }
-  }
-  let y = 4;
-  bands.forEach((b, bi) => {
-    b.corrY = y + Math.max(0, ...b.top.map((r) => r.h)); b.cy = b.corrY + CORR / 2;
-    b.right = Math.max(b.topW, b.botW);
-    let x = SPINE;
-    for (const r of b.top) { Object.assign(r, { x, y: b.corrY - r.h, band: bi, doorSide: "bottom" }); x += r.w; }
-    x = SPINE;
-    for (const r of b.bottom) { Object.assign(r, { x, y: b.corrY + CORR, band: bi, doorSide: "top" }); x += r.w; }
-    y = b.corrY + CORR + Math.max(0, ...b.bottom.map((r) => r.h)) + 6;
-  });
-  return { bands, h: y, floorY: bands.at(-1).corrY + CORR };
-}
-
 let shape = ""; // where every room is, to notice when they move
 function layout() {
   const avail = Math.max(260, Math.floor(canvas.parentElement.clientWidth / P) - 4);
   const seatCount = world.rigs.reduce((n, r) => n + r.seats.length, 0);
   const list = [
-    { kind: "boss", w: BOSS_W, h: BOSS_H },
+    bossRoom(),
     ...[...world.rigs].sort((a, b) => a.name.localeCompare(b.name)).map(rigRoom),
     coffeeRoom(seatCount), // last: it's big and says the least
   ];
-  // The coffee room goes last: in the next free place, or tucked under the last
-  // row with its door on the left hallway, whichever makes the office shorter.
-  const cafe = list.at(-1);
-  const plain = pack(list, avail), tucked = pack(list.slice(0, -1), avail);
-  const under = Math.max(tucked.floorY, ...tucked.bands.at(-1).bottom.filter((r) => r.x < SPINE + cafe.w).map((r) => r.y + r.h));
-  const tuckedH = Math.max(tucked.h, under + cafe.h + 6);
-  const tuck = tucked.bands.at(-1).bottom.length > 0 && tuckedH < plain.h;
-  bands = (tuck ? pack(list.slice(0, -1), avail) : pack(list, avail)).bands; // packing places the rooms, so the chosen one runs last
-  if (tuck) Object.assign(cafe, { x: SPINE, y: under, band: -1, doorSide: "left" });
-  worldW = Math.max(...list.map((r) => r.x + r.w), ...bands.map((b) => b.right)) + 4;
-  worldH = tuck ? tuckedH : plain.h;
+  const plan = floorPlan(list, avail);
+  bands = plan.bands; spineEnd = plan.spineEnd;
+  worldW = plan.w + EDGE;
+  worldH = plan.h + EDGE;
   rooms = list;
   const taken = coffee?.taken; // seats keep their spots across redraws
   for (const r of rooms) {
@@ -128,12 +82,10 @@ function layout() {
   boss.desk = { x: boss.x + boss.w / 2 + 10, y: boss.iy + 30 };
   coffee.taken = taken;
   coffee.spots = [];
-  for (let t = 0; t < coffee.tables; t++) {
-    const tx = coffee.ix + AISLE + 10 + (t % coffee.tcols) * TABLE_DX + 8;
-    const ty = coffee.iy + 26 + Math.floor(t / coffee.tcols) * TABLE_DY;
+  coffee.tableXY = tablesIn(coffee);
+  coffee.tableXY.forEach(({ x: tx, y: ty }, t) => {
     coffee.spots.push({ x: tx, y: ty - 3, dir: "down", t }, { x: tx - 10, y: ty + 4, dir: "right", t }, { x: tx + 10, y: ty + 4, dir: "left", t }, { x: tx, y: ty + 13, dir: "up", t });
-  }
-  coffee.tableXY = Array.from({ length: coffee.tables }, (_, t) => ({ x: coffee.ix + AISLE + 18 + (t % coffee.tcols) * TABLE_DX, y: coffee.iy + 26 + Math.floor(t / coffee.tcols) * TABLE_DY }));
+  });
 
   // The rooms moved (a resize, a new seat): everyone goes straight to their new place.
   const now = rooms.map((r) => [r.rig?.id ?? r.kind, r.x, r.y, r.w, r.h, r.tables]).join();
@@ -149,16 +101,6 @@ function layout() {
   canvas.style.height = `${worldH * P}px`;
   canvas.width = Math.ceil(worldW * P * dpr);
   canvas.height = Math.ceil(worldH * P * dpr);
-}
-
-function seatGeom(r, i) {
-  const per = r.cols * 2, p = Math.floor(i / per), j = i % per;
-  const row = j < r.cols ? 0 : 1, k = j % r.cols;
-  const pairY = r.iy + 4 + p * (PAIR_H + PAIR_GAP);
-  const cx = r.ix + AISLE + k * DW + DW / 2;
-  return row === 0
-    ? { row, cx, deskY: pairY + 16, x: cx, y: pairY + 18, dir: "down", aisleY: pairY + 2 }
-    : { row, cx, deskY: pairY + 23, x: cx - 2, y: pairY + 42, dir: "up", aisleY: pairY + PAIR_H + 3 };
 }
 
 function ensureChar(seat, room, g) {
@@ -406,10 +348,9 @@ function personStyle(c) {
 
 function drawHallways() {
   const floor = "#9a9ca3", line = "#8a8c93", runner = "#7b5a4a";
-  const first = bands[0], lastB = bands[bands.length - 1];
-  const end = Math.max(lastB.corrY + CORR, coffee.doorSide === "left" ? coffee.doorY + 10 : 0);
-  R(0, first.corrY, SPINE, end - first.corrY, floor);
-  R(SPINE / 2 - 3, first.corrY, 6, end - first.corrY, runner);
+  const first = bands[0];
+  R(0, first.corrY, SPINE, spineEnd - first.corrY, floor);
+  R(SPINE / 2 - 3, first.corrY, 6, spineEnd - first.corrY, runner);
   for (const b of bands) {
     R(0, b.corrY, b.right, CORR, floor);
     for (let xx = 0; xx < b.right; xx += 10) R(xx, b.corrY, 1, CORR, line);
