@@ -35,8 +35,12 @@ export function parseConfig(raw) {
     const repos = t.repos ?? [];
     if (!Array.isArray(repos) || repos.some((r) => !/^[\w.-]+\/[\w.-]+$/.test(r))) throw new Error(`board config: ${rig}'s "repos" must be a list of "owner/name"`);
     if (t.url != null && !/^https?:\/\//.test(t.url)) throw new Error(`board config: ${rig}'s "url" must start with http:// or https://`);
-    return { rig, issues: t.issues, url: t.url ?? null, lead: t.lead ?? "pm-lead", repos, jira: t.jira === true };
+    const issues = t.issues.replace(/^\^/, "").replace(/(?<!\\)\$$/, ""); // keys are looked for inside longer texts
+    return { rig, issues, url: t.url ?? null, lead: String(t.lead ?? "pm-lead").split("@")[0], repos, jira: t.jira === true };
   });
+  // One spelling per repo: GitHub takes any capitals.
+  const spelled = new Map();
+  for (const t of teams) t.repos = [...new Set(t.repos.map((r) => { const k = r.toLowerCase(); if (!spelled.has(k)) spelled.set(k, r); return spelled.get(k); }))];
   if (!teams.length) throw new Error("board config: no teams");
   // "#12" says nothing about whose 12 it is.
   const bare = teams.filter((t) => new RegExp(`^(?:${t.issues})$`).test("#1") || new RegExp(`^(?:${t.issues})$`).test("1"));
@@ -147,6 +151,7 @@ export function boardReader({ getJson, folders, boss }) {
     return [...all.values()];
   }
 
+  let last = null; // the newest board
   return async function readBoard(teams) {
     const stale = [], failed = new Set();
     const keep = async (name, read) => {
@@ -165,8 +170,9 @@ export function boardReader({ getJson, folders, boss }) {
         branches[t.rig] = seen.map((b) => ({ ...b, repo: named(b.repo, t.repos) })).filter((b) => b.branch && b.repo);
       }),
     ]);
-    // Without a team's queue, its READY reports and blockers are unknown, not absent.
-    if (teams.some((t) => !kept.has(`${t.rig}'s queue`))) return { teams: [], updatedAt: null, stale, error: null, unsure: true };
+    // Without a team's queue, its READY reports and blockers are unknown, not
+    // absent; without any repo, so are the PRs. The last board stands meanwhile.
+    if (teams.some((t) => !kept.has(`${t.rig}'s queue`)) || (repos.length && !repos.some((r) => kept.has(r)))) return { teams: [], updatedAt: null, ...last, stale, error: null, unsure: true };
     // GitHub works out conflicts when asked and answers UNKNOWN meanwhile (after
     // every merge to main, too). Until it knows, the last answer for the same
     // commit stands; `unsure` asks for another read soon.
@@ -222,10 +228,7 @@ export function boardReader({ getJson, folders, boss }) {
       result = deriveBoard({ ...known, tracker });
     }
 
-    return {
-      teams: result,
-      updatedAt: new Date().toISOString(), stale, error: null,
-      unsure: prs.some((p) => p.unsure),
-    };
+    last = { teams: result, updatedAt: new Date().toISOString() };
+    return { ...last, stale, error: null, unsure: prs.some((p) => p.unsure) };
   };
 }

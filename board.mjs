@@ -57,7 +57,7 @@ const keysIn = (text, pattern) => [...new Set(String(text ?? "").match(new RegEx
 // ("fix-2-columns") when the pattern names its projects.
 function branchKeys(branch, pattern) {
   const key = new RegExp(`^(?:${pattern})$`);
-  if (key.test("ZQXJ-1")) return keysIn(branch, pattern);
+  if (["ZQ-1", "ZQX-1", "ZQXJ-1", "ZQXJV-1"].some((k) => key.test(k))) return keysIn(branch, pattern);
   const found = String(branch ?? "").match(new RegExp(whole(pattern), "gi")) ?? [];
   return [...new Set(found.map((k) => [k, k.toUpperCase(), k.toLowerCase()].find((x) => key.test(x))).filter(Boolean))];
 }
@@ -88,9 +88,13 @@ const DOUBT = /\b(?:not|never|no longer|needs?|missing|pending|wait\w*|until|onc
 const TAKES_BACK = "withdraw(?:s|n|ing)?|withdrew|retract(?:s|ed|ing)?|revok(?:e|es|ed|ing)";
 const NOT_READY = new RegExp(`\\b(?:not|never|no longer|almost|nearly|${TAKES_BACK}|hold)\\b|n['’]t\\b`, "i");
 // The same, only where it can't be about anything else.
-const SURELY_NOT = new RegExp("(?:\\b(?:not|never|almost|nearly|no longer)|n['’]t)\\s+(?:yet\\s+|quite\\s+)?ready\\b|(?:\\b(?:not|never)|n['’]t)\\s+merge\\b"
+const SURELY_NOT = new RegExp("(?:\\b(?:not|never|almost|nearly|no longer)|n['’]t)[\\s-]+(?:yet\\s+|quite\\s+)?ready\\b|(?:\\b(?:not|never)|n['’]t)\\s+merge\\b"
   + `|\\b(?:${TAKES_BACK})\\s+(?:the\\s+|its\\s+)?ready\\b|\\bready\\s+(?:is\\s+|was\\s+)?(?:${TAKES_BACK})\\b`, "i");
 const CONDITION = /^\(\s*(?:after|assuming|provided|once|when|if|until|unless|pending|waiting|blocked|but)\b/i;
+const IF_FIRST = /\b(?:once|when|if|until|unless|after|pending|assuming|provided)\b/i;
+// A sentence of its own that tells the reader to wait with it.
+const HOLD = /^\s*(?:please\s+)?(?:hold|wait|blocked|needs?)\b/i;
+const MERGE_IF = /^\s*(?:please\s+)?(?:only (?:merge|after)|merge (?:only|after|once|when|if))\b/i;
 // Remarks in brackets are left out, unless they take the READY back.
 const clauses = (text) => text.replace(/\([^()]*\)/g, (r) => (SURELY_NOT.test(r) || CONDITION.test(r) ? " but not ready " : " ")).split(/[;\n]|\.(?=\s|$)/);
 
@@ -105,7 +109,7 @@ function covers(summary, pr, siblings) {
     // PRs first: "api 3 + web 7 READY" is about those only.
     const list = new RegExp(`(?:(?:${any.source})|[\\s+,&>/@]|#\\d+|\\b(?:and|at|then)\\b|\\b[0-9a-f]{7,40}\\b)*$`).exec(before)[0];
     const refs = list.search(any), lead = refs < 0 ? before : before.slice(0, before.length - list.length + refs);
-    if (!/(?:^|[\d:,;.–—-]|\bfollow-ups?)\s*$/.test(lead)) return false; // "withdrawing READY", "is web 7 READY"
+    if (!/(?:^|[\d:,;.]|(?:^|\s)[–—-]|\bfollow-ups?)\s*$/.test(lead) || IF_FIRST.test(lead)) return false; // "withdrawing READY", "is web 7 READY"
     if (refs >= 0) return me.test(list) && plain(after);
     const first = after.match(COMMIT)?.[0];
     if (first && !any.test(after.slice(0, after.indexOf(first))) && pr.head.startsWith(first)) return plain(after); // "READY at abc1234"
@@ -121,17 +125,24 @@ function takenBack(i, pr, siblings, sure) {
   const me = new RegExp(refTo(pr)), others = siblings.filter((p) => p !== pr).map((p) => new RegExp(refTo(p)));
   const about = (c) => me.test(c) || (c.match(COMMIT) ?? []).some((h) => pr.head.startsWith(h));
   const no = (c) => (sure ? SURELY_NOT.test(c) : /\bready\b/i.test(c) && NOT_READY.test(c));
-  // In the summary, "not ready" with no PR named is about the whole issue.
-  return clauses(i.summary ?? "").some((c) => no(c) && (about(c) || !others.some((o) => o.test(c))))
+  // In the summary, one with no PR named is about the whole issue. "Merge only
+  // after api 3" isn't about api 3, but about what this item reports.
+  const reported = sure && covers(i.summary ?? "", pr, siblings);
+  return clauses(i.summary ?? "").some((c) => (reported && MERGE_IF.test(c))
+      || ((no(c) || (reported && HOLD.test(c))) && (about(c) || !others.some((o) => o.test(c)))))
     || clauses(String(i.body ?? "")).some((c) => no(c) && about(c));
 }
 
 function report(pr, items, leads, siblings) {
   let changed = false;
   for (const i of items.filter((i) => involves(i, leads)).sort((a, b) => time(b.tsCreated) - time(a.tsCreated))) {
+    if (i.state === "canceled" || i.state === "failed" || i.closureReason === "canceled") continue;
     if (takenBack(i, pr, siblings, true)) break;
     if (covers(i.summary ?? "", pr, siblings)) {
-      const hex = itemText(i).match(COMMIT) ?? [];
+      if (i.state === "denied" || i.closureReason === "denied") break;
+      // The summary's commit, where it gives one that isn't another PR's.
+      const own = (i.summary.match(COMMIT) ?? []).filter((h) => !siblings.some((p) => p !== pr && p.head?.startsWith(h)));
+      const hex = own.length ? own : itemText(i).match(COMMIT) ?? [];
       if (hex.some((h) => pr.head.startsWith(h))) return { state: "ready", at: time(i.tsCreated) };
       // A commit-like word needs a letter and a digit here, or any long number would do.
       if (hex.some((h) => /\d/.test(h) && /[a-f]/.test(h))) changed = true;
@@ -161,10 +172,11 @@ function whatIsLeft(text, boss) {
 // on is only a mention. "You" is the page's placeholder, not a name.
 function forBoss(boss) {
   const names = [boss && boss.toLowerCase() !== "you" ? escape(boss) : null, "human"].filter(Boolean).join("|");
-  return new RegExp(`(?:^|\\b(?:waiting|blocked) (?:on|for)\\s+)(?:external:)?(?:${names})(?![\\p{L}\\p{N}])`, "iu");
+  // "external:sam-decision" is theirs; "dev-api: …" isn't a boss called Dev.
+  return new RegExp(`(?:^|\\b(?:waiting|blocked) (?:on|for)\\s+)(?:external:(?:${names})(?![\\p{L}\\p{N}])|(?:${names})(?![\\p{L}\\p{N}]|-\\p{L}))`, "iu");
 }
 
-const isPerson = (session, boss) => /^human(?:$|-)/i.test(seatOf(session)) || forBoss(boss).test(seatOf(session));
+const isPerson = (session, boss) => /^human(?:$|-)/i.test(seatOf(session)) || seatOf(session).toLowerCase() === boss?.toLowerCase();
 
 const QITEM = /^qitem-[\w-]+$/;
 // Where an item went on when it was handed to someone or replaced: the next
@@ -220,6 +232,10 @@ function blockersOf(items, all, boss, pattern) {
 const stripKey = (text, pattern) => String(text ?? "")
   .replace(new RegExp(`^[\\s\\[(]*(?:${pattern})(?:\\s*[+,&/]\\s*(?:${pattern}|\\d+))*[\\])]*[\\s:–—-]*`), "").trim();
 
+// An item filed without a summary goes by its text's first line.
+const titled = (i) => (String(i.summary ?? "").trim() ? i
+  : { ...i, summary: (String(i.body ?? "").split("\n").find((l) => l.trim()) ?? "").replace(/^\s*#+\s+/, "").trim().slice(0, 300) });
+
 // teams:    [{ rig, issues: "CS-\\d+", url: "https://…/{key}" | null, lead, repos: ["owner/name"] }]
 // queue:    { rig: [queue item] }
 // others:   queue items from elsewhere that these wait on (see missingItems)
@@ -229,6 +245,7 @@ const stripKey = (text, pattern) => String(text ?? "")
 //              conflict: true|false|null (GitHub hasn't worked it out yet) }]
 // tracker:  { key: { status, done, title } }, for the issues Jira answered about
 export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, others = [], now = Date.now() }) {
+  queue = Object.fromEntries(Object.entries(queue).map(([rig, items]) => [rig, items.map(titled)]));
   // 1. What each team says about each issue.
   const mine = new Map(teams.map((t) => {
     const issues = new Map();
@@ -353,7 +370,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     const lastAt = Math.max(lastItem, lastMerge, ...e.branches.map((b) => time(b.committedAt)), ...open.map((p) => time(p.updatedAt)));
     const latest = items[0];
     return {
-      key, also, stage, url: t.url ? t.url.replace("{key}", key) : null, jira,
+      key, also, stage, url: t.url ? t.url.replace("{key}", () => encodeURIComponent(key.replace(/^#/, ""))) : null, jira,
       title: tracker[key]?.title || stripKey(shown[0]?.title, t.issues) || stripKey(latest?.summary, t.issues) || null,
       prs: shown, ready: { of: open.length, count: readyCount },
       blockers, waits: waits.map((b) => ({ ...b, sinceReady: stage === "ready" && time(b.since) > readyAt })),

@@ -127,6 +127,9 @@ export function seatState(node, screen = null) {
   return { state: "needs_input", reason: SCREEN_REASON[seen] ? `${f.flag}; ${SCREEN_REASON[seen]}` : f.flag, unverified: null };
 }
 
+// The daemon's two signals disagree about a prompt: only the screen as it is now tells.
+export const isDisputed = (node) => liveState(node).disputed != null;
+
 // Whether seatState needs this seat's screen to decide: the daemon's two
 // signals disagree about a prompt, or it is flagged (not held), not waiting for
 // a person, and no fresh hook vouches for it.

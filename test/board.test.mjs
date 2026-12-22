@@ -467,3 +467,38 @@ test("checks that gave no result aren't a pass", () => {
   assert.equal(checksOf([{ conclusion: "SKIPPED" }, { conclusion: "NEUTRAL" }]), null);
   assert.equal(checksOf([{ conclusion: "SUCCESS" }, { conclusion: "SKIPPED" }]), "passing");
 });
+
+test("READY with a hyphen, a condition before it or a hold after it isn't one", () => {
+  for (const s of ["AB-1 NOT-READY: web 7 at abc1234", "AB-1 REVIEW-READY: web 7 at abc1234", "AB-1: once api 3 merges, web 7 READY at abc1234", "AB-1: if QA passes, READY: web 7 at abc1234", "AB-1: pending design sign-off, web 7 READY @abc1234",
+    "AB-1 READY: web 7 at abc1234. Hold the merge", "AB-1 READY: web 7 at abc1234. Merge only after api 3", "AB-1 READY: web 7 at abc1234; needs QA first", "AB-1 READY: web 7 at abc1234\nBlocked on legal"])
+    assert.equal(says(s, "", pr(), s.includes("Hold") ? [before] : []), null, s);
+  assert.equal(says("AB-1 - READY: web 7 at abc1234. Decision before merge: wording"), "ready");
+});
+
+test("a READY report that was denied or canceled is no report", () => {
+  const c = (o) => only({ prs: [pr()], queue: { red: [item("AB-1 READY: web 7 at abc1234", o)] } }).stage;
+  assert.deepEqual([c({ state: "denied" }), c({ state: "canceled" }), c({ closureReason: "canceled" }), c({ state: "pending" })], ["review", "review", "review", "ready"]);
+});
+
+test("the commit in the summary is the one that counts", () => {
+  assert.equal(says("AB-1 READY: web 7 at 9999aaa", "pushed since: abc1234 not reviewed by anyone"), "changed");
+  assert.equal(says("AB-1: api 3 @fff0001 + web 7 READY", "web at abc1234"), "ready");
+});
+
+test("a boss's name that starts a seat's name isn't the boss", () => {
+  const c = (boss, blockedOn) => only({ boss, prs: [pr()], queue: { red: [item("AB-1: x", { state: "blocked", blockedOn })] } });
+  assert.deepEqual([c("Dev", "dev-api: the migration is broken").blockers.length, c("Dev", "Dev: pick").waits.length, c("Sam", "human-readable names: dev-api").blockers.length], [1, 1, 1]);
+  assert.equal(only({ boss: "PM", queue: { red: [item("AB-1: x", { state: "pending" })] } }).waits.length, 0);
+});
+
+test("an item without a summary goes by its text's first line", () => {
+  const c = only({ prs: [pr()], queue: { red: [item("", { state: "blocked", blockedOn: "Sam: pick a header", body: "\n# AB-1: two questions\nmore" })] } });
+  assert.deepEqual([c.waits.length, c.latest.summary], [1, "AB-1: two questions"]);
+});
+
+test("a short project pattern isn't read into branch names, and #12 links to issue 12", () => {
+  const t = { ...team(), issues: "[A-Z]{2,3}-\\d+" };
+  assert.deepEqual(deriveBoard({ teams: [t], queue: {}, prs: [], boss: "Sam", now: NOW, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "fix-2-columns" }] } })[0].issues, []);
+  const gh = { ...team(), issues: "#\\d+", url: "https://git.example/issues/{key}" };
+  assert.equal(deriveBoard({ teams: [gh], queue: { red: [item("#12: fix")] }, prs: [], branches: {}, boss: "Sam", now: NOW })[0].issues[0].url, "https://git.example/issues/12");
+});

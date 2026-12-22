@@ -23,7 +23,7 @@ import { hostname, networkInterfaces } from "node:os";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { needsScreen, seatState } from "./seat-state.mjs";
+import { isDisputed, needsScreen, seatState } from "./seat-state.mjs";
 import { asksFrom } from "./asks.mjs";
 import { boardReader, CONFIG_PATH, readConfig } from "./board-source.mjs";
 
@@ -60,12 +60,13 @@ async function getJson(path, timeout = READ_TIMEOUT_MS) {
 
 // Working, idle or "needs you": see seat-state.mjs. A flagged seat whose
 // hooks don't vouch for it is judged from its screen, read here (plain text,
-// no colours) at most once per SCREEN_CHECK_MS per seat.
+// no colours) at most once per SCREEN_CHECK_MS per seat; for a prompt the daemon
+// is in two minds about, at every read of its rig.
 const SCREEN_CHECK_MS = 20000;
 const screenCache = new Map(); // session -> { at, screen }
-async function screenOf(session) {
+async function screenOf(session, maxAge = SCREEN_CHECK_MS) {
   const hit = screenCache.get(session);
-  if (hit && Date.now() - hit.at < SCREEN_CHECK_MS) return hit.screen;
+  if (hit && Date.now() - hit.at < maxAge) return hit.screen;
   let screen = null;
   try {
     const target = `=${session}:`;
@@ -153,7 +154,7 @@ const cwdOf = new Map(); // session -> its working folder (for the work board; n
 async function seatsOf(nodes) {
   const agents = nodes.filter((n) => n.nodeKind === "agent");
   for (const n of agents) if (n.cwd) cwdOf.set(n.canonicalSessionName, n.cwd);
-  const screens = await Promise.all(agents.map((n) => (needsScreen(n) ? screenOf(n.canonicalSessionName) : null)));
+  const screens = await Promise.all(agents.map((n) => (needsScreen(n) ? screenOf(n.canonicalSessionName, isDisputed(n) ? 0 : undefined) : null)));
   return agents
     .map((n, i) => ({
       session: n.canonicalSessionName,

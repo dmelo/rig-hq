@@ -110,3 +110,20 @@ test("bare numbers can't be two trackers' keys at once", () => {
   assert.throws(() => parseConfig(cfg(["acme/api"])), /red and blue/);
   assert.equal(parseConfig(cfg(["acme/web"])).length, 2);
 });
+
+test("adding a team, or losing gh, doesn't blank or fake the board", async () => {
+  const blue = { ...team, rig: "blue", issues: "CD-\\d+" };
+  fake(`(a) => [0, a.includes("open") ? ${JSON.stringify(JSON.stringify([pr({})]))} : "[]"]`);
+  const read = boardReader({ boss: "Sam", folders: () => ({}), getJson: async (path) => { if (path.includes("blue")) throw new Error("too slow"); return [item("AB-1 READY: web#7 at abc1234")]; } });
+  await read([team]);
+  const b = await read([team, blue]);
+  assert.deepEqual([b.teams[0].issues[0].stage, b.stale.length, b.unsure], ["ready", 1, true]);
+  fake(`() => [1, ""]`);
+  const c = await reader({ items: [item("AB-1 READY: web#7 at abc1234")] })([team]);
+  assert.deepEqual([c.teams, c.updatedAt, c.stale.length > 0], [[], null, true]);
+});
+
+test("the config's spelling is put right", () => {
+  const [a, b] = parseConfig({ teams: { red: { issues: "^AB-\\d+$", lead: "pm-lead@red", repos: ["acme/web"] }, blue: { issues: "AB-\\d+", repos: ["Acme/Web"] } } });
+  assert.deepEqual([a.issues, a.lead, b.repos], ["AB-\\d+", "pm-lead", ["acme/web"]]);
+});
