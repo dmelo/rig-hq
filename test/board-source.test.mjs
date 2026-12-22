@@ -28,7 +28,7 @@ const reader = (queue, seats = []) => boardReader({ boss: "Sam", folders: () => 
 
 test("a PR with more checks than a list gives is read on its own", async () => {
   const ok = { name: "a", conclusion: "SUCCESS" }, listed = pr({ statusCheckRollup: Array.from({ length: 100 }, (_, i) => ({ ...ok, name: `c${i}` })) });
-  fake(`(a) => a[1] === "view" ? [0, ${JSON.stringify(JSON.stringify({ statusCheckRollup: [...listed.statusCheckRollup, { name: "last", conclusion: "FAILURE" }] }))}] : [0, a.includes("open") ? ${JSON.stringify(JSON.stringify([listed]))} : "[]"]`);
+  fake(`(a) => a[1] === "checks" ? [0, '[{"bucket":"pass"},{"bucket":"fail"}]'] : [0, a.includes("open") ? ${JSON.stringify(JSON.stringify([listed]))} : "[]"]`);
   const b = await reader({ items: [item("AB-1 READY: web#7 at abc1234")] })([team]);
   assert.deepEqual([b.teams[0].issues[0].stage, b.teams[0].issues[0].prs[0].checks, b.stale], ["review", "failing", []]);
 });
@@ -60,4 +60,20 @@ test("a blocker is followed from rig to rig", async () => {
   const elsewhere = { "qitem-x": item("x", { qitemId: "qitem-x", state: "handed-off", successors: [{ qitemId: "qitem-y" }] }), "qitem-y": item("schema", { qitemId: "qitem-y", state: "in-progress", destinationSession: "dev-db@far" }) };
   const b = await reader({ items: [item("AB-1: web", { state: "blocked", blockedOn: "qitem-x" })], elsewhere })([team]);
   assert.deepEqual(b.teams[0].issues[0].blockers.map((x) => x.text), ["waiting on dev-db: schema"]);
+});
+
+test("a check that failed and passed again: gh knows whether it was the same one", async () => {
+  const run = (conclusion, h) => ({ name: "title", workflowName: "Lint", conclusion, startedAt: ago(h) });
+  const list = JSON.stringify([pr({ statusCheckRollup: [run("FAILURE", 2), run("SUCCESS", 1)] })]);
+  const checks = async (buckets) => {
+    fake(`(a) => a[1] === "checks" ? [0, ${JSON.stringify(JSON.stringify(buckets.map((bucket) => ({ bucket }))))}] : [0, a.includes("open") ? ${JSON.stringify(list)} : "[]"]`);
+    return (await reader({ items: [item("AB-1: go")] })([team])).teams[0].issues[0].prs[0].checks;
+  };
+  assert.deepEqual([await checks(["pass"]), await checks(["pass", "fail"]), await checks(["pass", "pending"]), await checks(["skipping"])], ["passing", "failing", "pending", null]);
+});
+
+test("a repo's name matches whatever its capitals", async () => {
+  fake(`(a) => [0, a[0] === "api" ? '{"data":{"k0":{"nodes":[]}}}' : "[]"]`, `(a) => a[2] === "branch" ? [0, "AB-1\\n"] : a[2] === "remote" ? [0, "git@github.com:Acme/Web.git\\n"] : a[2] === "log" ? [0, "${ago(1)}\\n"] : [0, "1\\n"]`);
+  const b = await reader({ items: [] }, [{ seat: "dev-web", cwd: dir }])([team]);
+  assert.deepEqual(b.teams[0].issues.map((c) => c.seats), [["dev-web"]]);
 });

@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { checksOf, deriveBoard, missingItems } from "./board.mjs";
+import { checksOf, deriveBoard, unclearChecks, missingItems } from "./board.mjs";
 
 export const CONFIG_PATH = process.env.RIG_HQ_BOARD
   || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "rig-hq", "board.json");
@@ -44,17 +44,23 @@ export function parseConfig(raw) {
 // while a PR is open.
 const PAST_FIELDS = "number,url,title,headRefName,headRefOid,state,isDraft,updatedAt,mergedAt";
 const OPEN_FIELDS = `${PAST_FIELDS},mergeable,statusCheckRollup`;
+const named = (repo, repos) => repos.find((r) => r.toLowerCase() === repo?.toLowerCase());
 const toPr = (repo) => (p) => ({
   repo, number: p.number, url: p.url, title: p.title, branch: p.headRefName, head: p.headRefOid,
-  state: p.state.toLowerCase(), draft: p.isDraft, checks: checksOf(p.statusCheckRollup),
+  state: p.state.toLowerCase(), draft: p.isDraft, checks: p.checks !== undefined ? p.checks : checksOf(p.statusCheckRollup),
   conflict: { CONFLICTING: true, MERGEABLE: false }[p.mergeable] ?? null, updatedAt: p.updatedAt, mergedAt: p.mergedAt,
 });
-// A list gives at most 100 checks per PR; one with that many is read on its own.
+// A list gives at most 100 checks per PR, and doesn't say which event started
+// each. Where that matters, `gh pr checks` has them all, the newest run of each.
 const LISTED_CHECKS = 100;
+async function allChecks(repo, number) {
+  const all = JSON.parse(await run("gh", ["pr", "checks", String(number), "-R", repo, "--json", "bucket"])).map((c) => c.bucket);
+  return all.some((b) => b === "fail" || b === "cancel") ? "failing" : all.includes("pending") ? "pending" : all.includes("pass") ? "passing" : null;
+}
 const ghPrs = async (repo, args) => {
   const list = JSON.parse(await run("gh", ["pr", "list", "-R", repo, ...args]));
-  await Promise.all(list.filter((p) => p.statusCheckRollup?.length >= LISTED_CHECKS).map(async (p) =>
-    Object.assign(p, JSON.parse(await run("gh", ["pr", "view", String(p.number), "-R", repo, "--json", "statusCheckRollup"])))));
+  await Promise.all(list.filter((p) => p.state === "OPEN" && (p.statusCheckRollup?.length >= LISTED_CHECKS || unclearChecks(p.statusCheckRollup ?? [])))
+    .map(async (p) => { p.checks = await allChecks(repo, p.number); }));
   return list.map(toPr(repo));
 };
 
@@ -64,7 +70,7 @@ async function mergedFor(keys, repos) {
   const where = repos.map((r) => `repo:${r}`).join(" ");
   const parts = keys.map((k, i) => `k${i}:search(type:ISSUE,first:10,query:${JSON.stringify(`${where} is:pr is:merged in:title "${k}"`)}){nodes{... on PullRequest{${FOUND}}}}`);
   const { data } = JSON.parse(await run("gh", ["api", "graphql", "-f", `query={${parts.join(" ")}}`]));
-  return keys.map((k, i) => [k, data[`k${i}`].nodes.map((p) => toPr(p.repository.nameWithOwner)(p))]);
+  return keys.map((k, i) => [k, data[`k${i}`].nodes.map((p) => toPr(named(p.repository.nameWithOwner, repos))(p))]);
 }
 const listPrs = async (repo) => {
   const [open, past] = await Promise.all([
@@ -129,7 +135,8 @@ export function boardReader({ getJson, folders, boss }) {
       ...teams.map(async (t) => {
         queue[t.rig] = await keep(`${t.rig}'s queue`, () => getJson(`/api/queue/list?rig=${encodeURIComponent(t.rig)}&limit=${QUEUE_LIMIT}`));
         const seen = await Promise.all((where[t.rig] ?? []).map(async ({ seat, cwd }) => ({ seat, ...(await keep(`${seat}@${t.rig}'s checkout`, () => checkout(cwd))) })));
-        branches[t.rig] = seen.filter((b) => b.branch && t.repos.includes(b.repo));
+        // GitHub takes a repo's name in any case; the config's spelling is the one used here.
+        branches[t.rig] = seen.map((b) => ({ ...b, repo: named(b.repo, t.repos) })).filter((b) => b.branch && b.repo);
       }),
     ]);
     // GitHub works out conflicts when asked and answers UNKNOWN meanwhile (after
@@ -144,7 +151,7 @@ export function boardReader({ getJson, folders, boss }) {
 
     // A parked branch can be older than the newest PAST_LIMIT pull requests. Ask
     // for its own, or an issue merged long ago would look like one being built.
-    const missing = teams.flatMap((t) => branches[t.rig].filter((b) => new RegExp(t.issues).test(b.branch)))
+    const missing = teams.flatMap((t) => branches[t.rig].filter((b) => new RegExp(t.issues, "i").test(b.branch)))
       .filter((b) => !prs.some((p) => p.repo === b.repo && p.branch === b.branch));
     const extra = new Map();
     await Promise.all(missing.map(async ({ repo, branch }) => {

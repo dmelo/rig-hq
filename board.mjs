@@ -40,15 +40,27 @@ export function leadingKeys(summary, pattern) {
   if (!m || m.index > LEAD_IN) return [];
   if (/^\s*\.\.+\s*\S*\d/.test(text.slice(m.index + m[0].length))) return []; // "CS-1..9": about the lot, not the first
   const keys = [m[0]];
-  const prefix = m[0].replace(/\d+$/, "");
+  let prefix = m[0].replace(/\d+$/, "");
   let rest = text.slice(m.index + m[0].length);
   // Named groups: the pattern may have groups of its own.
   const next = new RegExp(`^\\s*(?:[+,&/]|and)\\s*(?:(?<key>${pattern})|(?<=/)(?<num>\\d+))(?![A-Za-z0-9])`);
-  for (let n; (n = next.exec(rest)); rest = rest.slice(n[0].length)) keys.push(n.groups.key ?? prefix + n.groups.num);
+  for (let n; (n = next.exec(rest)); rest = rest.slice(n[0].length)) {
+    if (n.groups.key) prefix = n.groups.key.replace(/\d+$/, "");
+    keys.push(n.groups.key ?? prefix + n.groups.num);
+  }
   return [...new Set(keys)];
 }
 
 const keysIn = (text, pattern) => [...new Set(String(text ?? "").match(new RegExp(whole(pattern), "g")) ?? [])];
+
+// A branch often has its key in lower case. That can only be told from a word
+// ("fix-2-columns") when the pattern names its projects.
+function branchKeys(branch, pattern) {
+  const key = new RegExp(`^(?:${pattern})$`);
+  if (key.test("ZQXJ-1")) return keysIn(branch, pattern);
+  const found = String(branch ?? "").match(new RegExp(whole(pattern), "gi")) ?? [];
+  return [...new Set(found.map((k) => [k, k.toUpperCase(), k.toLowerCase()].find((x) => key.test(x))).filter(Boolean))];
+}
 
 const itemText = (i) => `${i.summary ?? ""}\n${i.body ?? ""}`;
 const involves = (i, leads) => [i.sourceSession, i.destinationSession].some((s) => leads.includes(s) || leads.includes(seatOf(s)));
@@ -72,33 +84,38 @@ const refTo = (pr) => {
 const COMMIT = /\b[0-9a-f]{7,40}\b/g;
 const FOLLOWS = /^\s*(?:$|[:,.;@!–—-]|(?:at|again|to merge|to test|urgent)\b)/i; // what may come after a report's READY
 const LINKS = /(?:\s|@|\b(?:at|is|are|now)\b|\b[0-9a-f]{7,40}\b)+$/; // between a PR and its READY
-const DOUBT = /\b(?:not|needs?|missing|pending|wait\w*|until|once)\b|n['’]t\b/i;
+const DOUBT = /\b(?:not|never|no longer|needs?|missing|pending|wait\w*|until|once|when|if|unless|but|except|still|block\w*|fail\w*|hold)\b|n['’]t\b/i;
 const NOT_READY = /\b(?:not|never|no longer|almost|nearly|withdr[ae]w\w*|retract\w*|revok\w*|hold)\b|n['’]t\b/i;
-const clauses = (text) => text.split(/[;\n]|\.(?=\s|$)/);
+// The same, only where it can't be about anything else.
+const SURELY_NOT = /(?:\b(?:not|never|almost|nearly|no longer)|n['’]t)\s+(?:yet\s+|quite\s+)?ready\b|\b(?:withdr[ae]w\w*|retract\w*|revok\w*)\b|(?:\b(?:not|never)|n['’]t)\s+merge\b/i;
+const clauses = (text) => text.replace(/\([^()]*\)/g, " ").split(/[;\n]|\.(?=\s|$)/);
 
+// Whether a summary has a report for this PR. Each PR needs a mention of its own,
+// in the same clause as READY, with nothing after it that qualifies it.
 function covers(summary, pr, siblings) {
-  const text = summary.replace(/\([^()]*\)/g, " ");
   const me = new RegExp(refTo(pr)), any = new RegExp([pr, ...siblings].map(refTo).join("|"));
-  return [...text.matchAll(/\bREADY\b/g)].some((m) => {
+  const plain = (rest) => { const other = rest.search(any); return !DOUBT.test(other < 0 ? rest : rest.slice(0, other)); };
+  return clauses(summary).some((text) => [...text.matchAll(/\bREADY\b/g)].some((m) => {
     const after = text.slice(m.index + 5), before = text.slice(0, m.index).replace(LINKS, "");
     if (!FOLLOWS.test(after) && after.search(any) !== 1) return false;
     // PRs first: "api 3 + web 7 READY" is about those only.
     const list = new RegExp(`(?:(?:${any.source})|[\\s+,&>/@]|#\\d+|\\b(?:and|at|then)\\b|\\b[0-9a-f]{7,40}\\b)*$`).exec(before)[0];
-    if (any.test(list)) return me.test(list);
+    if (any.test(list)) return me.test(list) && plain(after);
     if (!/(?:^|[\d:,;.–—-]|\bfollow-ups?)\s*$/.test(before)) return false; // "withdrawing READY", "almost READY"
     const first = after.match(COMMIT)?.[0];
-    if (first && !any.test(after.slice(0, after.indexOf(first))) && pr.head.startsWith(first)) return true; // "READY at abc1234"
+    if (first && !any.test(after.slice(0, after.indexOf(first))) && pr.head.startsWith(first)) return plain(after); // "READY at abc1234"
     const at = me.exec(after);
     if (!at) return false;
-    const rest = clauses(after.slice(at.index + at[0].length))[0], other = rest.search(any);
-    return !DOUBT.test(other < 0 ? rest : rest.slice(0, other));
-  });
+    const rest = after.slice(at.index + at[0].length);
+    // "web 7 at abc1234, …" is a list's entry; "web 7 at abc1234 in QA" is a remark.
+    return /^\s*(?:(?:at\s+|@\s*)?[0-9a-f]{7,40}\b)?\s*(?:$|[^\s\w]|(?:first|then|and|last)\b)/.test(rest) && plain(rest);
+  }));
 }
 
-function takenBack(i, pr, siblings) {
+function takenBack(i, pr, siblings, sure) {
   const me = new RegExp(refTo(pr)), others = siblings.filter((p) => p !== pr).map((p) => new RegExp(refTo(p)));
   const about = (c) => me.test(c) || (c.match(COMMIT) ?? []).some((h) => pr.head.startsWith(h));
-  const no = (c) => /\bready\b/i.test(c) && NOT_READY.test(c);
+  const no = (c) => (sure ? SURELY_NOT.test(c) : /\bready\b/i.test(c) && NOT_READY.test(c));
   // In the summary, "not ready" with no PR named is about the whole issue.
   return clauses(i.summary ?? "").some((c) => no(c) && (about(c) || !others.some((o) => o.test(c))))
     || clauses(String(i.body ?? "")).some((c) => no(c) && about(c));
@@ -107,12 +124,13 @@ function takenBack(i, pr, siblings) {
 function report(pr, items, leads, siblings) {
   let changed = false;
   for (const i of items.filter((i) => involves(i, leads)).sort((a, b) => time(b.tsCreated) - time(a.tsCreated))) {
+    if (takenBack(i, pr, siblings, true)) break;
     if (covers(i.summary ?? "", pr, siblings)) {
       const hex = itemText(i).match(COMMIT) ?? [];
       if (hex.some((h) => pr.head.startsWith(h))) return { state: "ready", at: time(i.tsCreated) };
       // A commit-like word needs a letter and a digit here, or any long number would do.
       if (hex.some((h) => /\d/.test(h) && /[a-f]/.test(h))) changed = true;
-    } else if (takenBack(i, pr, siblings)) break;
+    } else if (takenBack(i, pr, siblings, false)) break;
   }
   return { state: changed ? "changed" : null, at: 0 };
 }
@@ -141,6 +159,8 @@ function forBoss(boss) {
   return new RegExp(`(?:^|\\b(?:waiting|blocked) (?:on|for)\\s+)(?:external:)?(?:${names})(?![\\p{L}\\p{N}])`, "iu");
 }
 
+// A seat that parked its item until the merge ("external:merge of web#7").
+const FOR_MERGE = /^(?:external:)?\s*(?:waiting (?:on|for) )?(?:the )?(?:merge|release|deploy)(?!\s+conflict)\b/i;
 const QITEM = /^qitem-[\w-]+$/;
 // Where an item went on when it was handed to someone or replaced: the next
 // item's id, or null when it ended there.
@@ -176,13 +196,15 @@ function blockersOf(items, all, boss, pattern) {
   return items.filter((i) => i.state === "blocked").map((i) => {
     const on = String(i.blockedOn ?? "").trim();
     const target = find(on).item;
-    // Handed on to nobody we can see is still open; anything else that isn't open has ended.
-    if (target && !OPEN_STATES.has(target.state) && target.state !== "handed-off") return null; // what it waited for has closed
-    const asked = target && isBoss(target.destinationSession);
-    const text = asked ? stripKey(target.summary, pattern) || target.summary || "" : target ? `waiting on ${seatOf(target.destinationSession)}: ${target.summary ?? ""}`
+    if (target?.state === "done") return null; // what it waited for has closed
+    // Failed, denied, canceled: it ended, but what this waits for won't come.
+    const lost = target && !OPEN_STATES.has(target.state) && target.state !== "handed-off";
+    const who = target && seatOf(target.destinationSession);
+    const asked = target && !lost && isBoss(target.destinationSession);
+    const text = asked ? stripKey(target.summary, pattern) || target.summary || "" : lost ? `${who}'s part ${target.state === "failed" ? "" : "was "}${target.state}: ${target.summary ?? ""}` : target ? `waiting on ${who}: ${target.summary ?? ""}`
       : QITEM.test(on) ? "waiting on another queue item" : on.replace(/^external:/, "") || i.summary || "no reason given";
     const forYou = asked || (!target && you.test(on));
-    return { you: forYou, text: (forYou ? whatIsLeft(text, boss) : text).trim().slice(0, 300), from: seatOf(i.destinationSession), since: i.waiting?.lastMeaningfulChange?.at ?? i.tsUpdated ?? i.tsCreated ?? null };
+    return { you: forYou, merge: !target && FOR_MERGE.test(on), text: (forYou ? whatIsLeft(text, boss) : text).trim().slice(0, 300), from: seatOf(i.destinationSession), since: i.waiting?.lastMeaningfulChange?.at ?? i.tsUpdated ?? i.tsCreated ?? null };
   }).filter(Boolean).sort((a, b) => time(b.since) - time(a.since));
 }
 
@@ -203,7 +225,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     const issues = new Map();
     const at = (key) => issues.get(key) ?? issues.set(key, { items: [], branches: [] }).get(key);
     for (const i of queue[t.rig] ?? []) for (const k of leadingKeys(i.summary, t.issues)) at(k).items.push(i);
-    for (const b of branches[t.rig] ?? []) for (const k of keysIn(b.branch, t.issues)) at(k).branches.push(b);
+    for (const b of branches[t.rig] ?? []) for (const k of branchKeys(b.branch, t.issues)) at(k).branches.push(b);
     return [t.rig, issues];
   }));
 
@@ -212,7 +234,7 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     if (!t.repos.includes(pr.repo)) continue;
     // Like a summary, a title is about the keys it starts with; a later one is
     // context, unless there is nothing else to go by.
-    const keys = [...new Set([...keysIn(pr.branch, t.issues), ...leadingKeys(pr.title, t.issues)])];
+    const keys = [...new Set([...branchKeys(pr.branch, t.issues), ...leadingKeys(pr.title, t.issues)])];
     for (const k of keys.length ? keys : keysIn(pr.title, t.issues)) {
       const list = prsOf.get(k) ?? prsOf.set(k, []).get(k);
       if (!list.includes(pr)) list.push(pr);
@@ -267,7 +289,10 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     const statuses = keys.map((k) => tracker[k]).filter(Boolean);
     const jira = statuses.length ? { status: (statuses.find((s) => !s.done) ?? statuses[0]).status, done: statuses.length === keys.length && statuses.every((s) => s.done) } : null;
 
-    const queueBlocks = blockersOf(items, everything, boss, t.issues);
+    // Waiting for the merge of this very work is no reason not to merge it.
+    const refs = new RegExp(all.map(refTo).join("|") || "(?!)");
+    const ownMerge = (b) => b.merge && (refs.test(b.text) || !/#\d|\s\d+\b/.test(b.text));
+    const queueBlocks = blockersOf(items, everything, boss, t.issues).filter((b) => !ownMerge(b));
     // A wait written before the merge was usually for the merge itself.
     const waits = queueBlocks.filter((b) => b.you && (open.length || time(b.since) > lastMerge));
 
@@ -281,12 +306,17 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
     });
     const recent = items.some((i) => OPEN_STATES.has(i.state)) || (!closed.length && now - lastItem < RECENT_DAYS * DAY);
 
+    // Taken up again: work given out, or stuck, since the last merge (not its last steps).
+    const old = now - lastMerge > DONE_DAYS * DAY;
+    const again = merged.length > 0 && (items.some((i) => (i.state === "pending" || i.state === "in-progress") && time(i.tsCreated) > lastMerge)
+      || (old && queueBlocks.some((b) => !b.you && time(b.since) > lastMerge)));
+
     let stage;
     if (open.length) stage = "review";
-    else if (jira?.done && now - lastMerge > DONE_DAYS * DAY) return null; // finished, maybe somewhere this board doesn't look
-    else if (working && !jira?.done) stage = "building";
+    else if (jira?.done && old) return null; // finished, maybe somewhere this board doesn't look
+    else if ((working || again) && !jira?.done) stage = "building";
     else if (merged.length) {
-      if (now - lastMerge > DONE_DAYS * DAY && !waits.length) return null;
+      if (old && !waits.length) return null;
       stage = "done";
     } else if (recent) stage = "building";
     else return null;
@@ -338,6 +368,11 @@ export function deriveBoard({ teams, queue, branches, prs, boss, tracker = {}, o
   if (unowned.length) out.push({ rig: null, issues: unowned });
   return out;
 }
+
+// Two runs of one name, one of them failed: the list doesn't say whether they are
+// the same check run again or two different ones.
+export const unclearChecks = (rollup) => checksOf(rollup) === "failing"
+  && new Set(rollup.map((c) => `${c.workflowName ?? ""}/${c.name ?? c.context ?? ""}`)).size < rollup.length;
 
 // GitHub's list of checks -> one word. A cancelled run stays in the list after
 // another replaces it, so it only counts if none of that name started later. Any

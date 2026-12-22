@@ -390,3 +390,49 @@ test("a fresh commit is activity", () => {
   assert.equal(on(hoursAgo(99)).quiet, true);
   assert.equal(on(undefined).quiet, false);
 });
+
+test("one PR's READY doesn't carry over to another in the same report", () => {
+  for (const s of ["AB-1 READY: api 3 at fff0001. Not ready: web 7 at abc1234", "AB-1 READY: api 3 at fff0001; NOT READY: web 7 at abc1234", "AB-1 READY: api 3 at fff0001; do not merge web 7 at abc1234",
+    "AB-1 READY: api 3 at fff0001; web 7 at abc1234 still in review", "AB-1 READY: api 3 at fff0001, web 7 at abc1234 is blocked on design", "AB-1 READY: api 3 at fff0001; web 7 at abc1234 failed QA", "AB-1 READY: api 3 at fff0001, web 7 at abc1234 in QA"])
+    assert.deepEqual([says(s), says(s, "", api)], [null, "ready"], s);
+  assert.deepEqual([says("AB-1 READY: api 3 at fff0001, web 7 at abc1234"), says("AB-1 READY: api 3 at fff0001, web 7 at abc1234", "", api)], ["ready", "ready"]);
+});
+
+test("a READY with a condition isn't one yet", () => {
+  for (const s of ["AB-1: web 7 READY @abc1234 once the migration lands", "AB-1: web 7 READY, but don't merge: @abc1234 loses data", "AB-1: web 7 READY @abc1234; don't merge yet", "AB-1 READY: web 7 @abc1234, if QA passes"])
+    assert.equal(says(s), null, s);
+});
+
+test("waiting for work that failed or was dropped is still a blocker", () => {
+  for (const state of ["failed", "denied", "canceled"]) {
+    const dep = item("AB-1: schema", { state, destinationSession: "dev-api@red" });
+    const c = only({ prs: [pr()], queue: { red: [dep, item("AB-1 READY: web#7 at abc1234", { tsCreated: hoursAgo(5) }), item("AB-1: web", { state: "blocked", blockedOn: dep.qitemId })] } });
+    assert.deepEqual([c.stage, c.blockers[0]?.text], ["review", `dev-api's part was ${state}: AB-1: schema`.replace("was failed", "failed")]);
+  }
+});
+
+test("a seat waiting for the merge doesn't hold the merge back", () => {
+  const stage = (blockedOn) => only({ prs: [pr()], queue: { red: [item("AB-1 READY: web 7 at abc1234", { tsCreated: hoursAgo(5) }), item("AB-1: release", { state: "blocked", blockedOn })] } }).stage;
+  for (const on of ["external:merge of web#7", "merge of web 7", "external:merge", "waiting for the merge"]) assert.equal(stage(on), "ready", on);
+  for (const on of ["external:merge of web#9", "dev-api: fix the merge of web#7", "merge conflict in web#7"]) assert.equal(stage(on), "review", on);
+});
+
+test("a short key in a list belongs to the project before it", () => {
+  assert.deepEqual(leadingKeys("AB-1, CD-2/3: x", "(?:AB|CD)-\\d+"), ["AB-1", "CD-2", "CD-3"]);
+});
+
+test("a branch can write the key in lower case", () => {
+  const branches = { red: [{ seat: "dev-web", repo: "acme/web", branch: "feat/ab-1-export" }] };
+  const c = only({ branches, prs: [pr({ title: "Add export", branch: "feat/ab-1-export" })] });
+  assert.deepEqual([c.key, c.seats, c.prs.length], ["AB-1", ["dev-web"], 1]);
+  // A pattern for any project can't tell a key from a word like this.
+  const any = { ...team(), issues: "[A-Z]+-\\d+" };
+  assert.deepEqual(deriveBoard({ teams: [any], queue: {}, prs: [], boss: "Sam", now: NOW, branches: { red: [{ seat: "dev-web", repo: "acme/web", branch: "fix-2-columns" }] } })[0].issues, []);
+});
+
+test("an issue taken up again after its merge is being built", () => {
+  const at = (h, o) => board({ prs: [pr({ state: "merged", mergedAt: hoursAgo(h) })], queue: { red: [item("AB-1: regression, redo", { state: "in-progress", ...o })] } })[0].issues[0]?.stage;
+  assert.deepEqual([at(240), at(48)], ["building", "building"]);
+  assert.equal(at(0.5), "done"); // from before the merge: its last steps
+  assert.equal(at(240, { state: "blocked", blockedOn: "dev-api: schema" }), "building");
+});
